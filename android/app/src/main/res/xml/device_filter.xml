@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vendor IDs in DECIMAL format as required by Android USB Host API -->
+<resources>
+    <!-- FTDI (FT232R, FT231X, etc.) — 0x0403 -->
+    <usb-device vendor-id="1027" />
+    <!-- WCH CH340 / CH341 — 0x1A86 -->
+    <usb-device vendor-id="6790" />
+    <!-- Silicon Labs CP210x — 0x10C4 -->
+    <usb-device vendor-id="4292" />
+    <!-- Prolific PL2303 — 0x067B -->
+    <usb-device vendor-id="1659" />
+</resources>

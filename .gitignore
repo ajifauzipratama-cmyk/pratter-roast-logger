@@ -1,0 +1,26 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Logs & OS files
+.DS_Store
+Thumbs.db
+*.log
+
+# Environment & local secrets
+.env
+.env.*
+*.local
+
+# Android build artifacts, caches & signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/.idea/
+android/*.iml
+*.keystore
+*.jks
+
+# Note: package-lock.json and android/ MUST remain tracked in Git.
