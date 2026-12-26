@@ -13,7 +13,10 @@ import {
   type ModbusConfig,
   type PresetId,
 } from './core/profiles.ts';
-import { RoastEngine } from './core/roastEngine.ts';
+import {
+  RoastEngine,
+  type RoastEngineOptions,
+} from './core/roastEngine.ts';
 import { MockSerialClient, type MockSpeed } from './hardware/mockSerial.ts';
 import {
   ModbusSerialClient,
@@ -28,11 +31,35 @@ import {
 } from './ui/loggerView.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.3.0-stage3';
+const APP_VERSION = 'v0.3.1-stage3';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
 
 const isAndroidNative =
   Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+
+function extractEngineOptions(cfg: ModbusConfig): RoastEngineOptions {
+  return {
+    targetDtrPct: cfg.targetDtrPct,
+    rorWindowSec: cfg.rorWindowSec,
+    enableEt: cfg.enableEt,
+    autoChargeEnabled: cfg.autoChargeEnabled,
+    autoChargeMinPreheatC: cfg.autoChargeMinPreheatC,
+    autoChargeDropC: cfg.autoChargeDropC,
+    autoChargeWindowSec: cfg.autoChargeWindowSec,
+    autoDryEndEnabled: cfg.autoDryEndEnabled,
+    autoDryEndTempC: cfg.autoDryEndTempC,
+    autoFcReminderEnabled: cfg.autoFcReminderEnabled,
+    autoFcReminderTempC: cfg.autoFcReminderTempC,
+    autoFcEnabled: cfg.autoFcEnabled,
+    autoFcTempC: cfg.autoFcTempC,
+    autoDropEnabled: cfg.autoDropEnabled,
+    autoDropRequireFc: cfg.autoDropRequireFc,
+    autoDropMinSec: cfg.autoDropMinSec,
+    autoDropDropC: cfg.autoDropDropC,
+    autoDropWindowSec: cfg.autoDropWindowSec,
+    autoEndDelaySec: cfg.autoEndDelaySec,
+  };
+}
 
 function loadTheme(): ThemeMode {
   try {
@@ -82,17 +109,13 @@ let liveState: ConnectionState = 'DISCONNECTED';
 let mockState: ConnectionState = 'DISCONNECTED';
 let lastLiveError: string | null = null;
 let detectedDevices: SerialDeviceInfo[] = [];
+let lastHandledAutoEventId = 0;
 
 let keepAwakeActive = false;
 let keepAwakeAuto = false;
 
 const audioAlert = new AudioAlertManager(currentConfig.audioAlertEnabled);
-const roastEngine = new RoastEngine({
-  targetDtrPct: currentConfig.targetDtrPct,
-  rorWindowSec: currentConfig.rorWindowSec,
-  autoDropEnabled: currentConfig.autoDropEnabled,
-  enableEt: currentConfig.enableEt,
-});
+const roastEngine = new RoastEngine(extractEngineOptions(currentConfig));
 
 function showScreen(screen: 'logger' | 'diag'): void {
   if (screen === 'diag') {
@@ -120,7 +143,7 @@ async function applyKeepAwake(nextActive: boolean, fromAuto = false): Promise<vo
       keepAwakeActive = true;
       keepAwakeAuto = fromAuto;
       diagView.appendSystemLog(
-        `KeepAwake aktif${fromAuto ? ' (otomatis selama roasting/polling)' : ''}.`,
+        `KeepAwake aktif${fromAuto ? ' (otomatis selama roasting/cooling/polling)' : ''}.`,
         'SYS',
       );
     } else {
@@ -143,7 +166,9 @@ async function applyKeepAwake(nextActive: boolean, fromAuto = false): Promise<vo
 function syncKeepAwakePolicy(): void {
   const snapshot = roastEngine.getSnapshot();
   const shouldKeepAwake =
-    snapshot.state === 'ROASTING' || liveState === 'POLLING';
+    snapshot.state === 'ROASTING' ||
+    snapshot.state === 'COOLING' ||
+    liveState === 'POLLING';
   if (shouldKeepAwake && !keepAwakeActive) {
     void applyKeepAwake(true, true);
   } else if (!shouldKeepAwake && keepAwakeAuto) {
@@ -159,7 +184,8 @@ function syncSourceStatus(): void {
     mode: sourceMode,
     connectionState: connState,
     mockSpeed: mockSerial.getSpeed(),
-    roasting: snapshot.state === 'ROASTING',
+    roastState: snapshot.state,
+    autoChargeEnabled: currentConfig.autoChargeEnabled,
     errorMessage: errMsg,
   });
 }
@@ -184,9 +210,22 @@ function handleReadingFromSource(
   loggerView.setSnapshot(snapshot);
   audioAlert.checkSnapshot(snapshot, timestampMs);
 
-  if (snapshot.autoDroppedThisSample) {
-    loggerView.showToast('AUTO-DROP terpicu (BT anjlok tajam).', 'warn');
-    diagView.appendSystemLog('AUTO-DROP terpicu otomatis.', 'SYS');
+  // Deduplicate auto-event toasts by unique monotonic ID
+  if (
+    snapshot.lastAutoEvent &&
+    snapshot.lastAutoEvent.id > lastHandledAutoEventId
+  ) {
+    lastHandledAutoEventId = snapshot.lastAutoEvent.id;
+    const ev = snapshot.lastAutoEvent;
+    const btText = ev.bt !== null ? ` · ${ev.bt.toFixed(1)} °C` : '';
+    const tone =
+      ev.type === 'DROP'
+        ? 'warn'
+        : 'info';
+    const message =
+      ev.type === 'COOL_END' ? 'SESI SELESAI' : `${ev.label}${btText}`;
+    loggerView.showToast(message, tone);
+    diagView.appendSystemLog(message, 'SYS');
     syncKeepAwakePolicy();
     syncSourceStatus();
   }
@@ -241,14 +280,10 @@ async function applyConfigUpdate(nextConfig: ModbusConfig): Promise<void> {
   loggerView.setEnableEt(currentConfig.enableEt);
   loggerView.setTargetDtrPct(currentConfig.targetDtrPct);
   audioAlert.setEnabled(currentConfig.audioAlertEnabled);
-  roastEngine.updateOptions({
-    targetDtrPct: currentConfig.targetDtrPct,
-    rorWindowSec: currentConfig.rorWindowSec,
-    autoDropEnabled: currentConfig.autoDropEnabled,
-    enableEt: currentConfig.enableEt,
-  });
+  roastEngine.updateOptions(extractEngineOptions(currentConfig));
   mockSerial.updateConfig(currentConfig);
   loggerView.setSnapshot(roastEngine.getSnapshot());
+  syncSourceStatus();
   await serialClient.updateConfig(currentConfig);
 }
 
@@ -263,9 +298,9 @@ const settingsModal = createSettingsModal({
 
 function switchSourceMode(): void {
   const snapshot = roastEngine.getSnapshot();
-  if (snapshot.state === 'ROASTING') {
+  if (snapshot.state === 'ROASTING' || snapshot.state === 'COOLING') {
     loggerView.showToast(
-      'Tidak bisa ganti LIVE/MOCK saat roasting berjalan.',
+      'Tidak bisa ganti LIVE/MOCK saat roasting atau cooling berjalan.',
       'warn',
     );
     return;
@@ -301,6 +336,21 @@ const loggerView = createLoggerView(loggerContainer, {
       mockSerial.setSpeed(speed);
       syncSourceStatus();
     },
+    onSimulateCharge() {
+      // Unlock Web Audio on user tap so AUTO CHARGE chime is not blocked by Android WebView.
+      audioAlert.unlock();
+      if (sourceMode !== 'MOCK') {
+        return;
+      }
+      if (roastEngine.getSnapshot().state !== 'IDLE') {
+        return;
+      }
+      mockSerial.simulateCharge();
+      loggerView.showToast(
+        'Simulasi tuang biji dimulai — menunggu AUTO CHARGE...',
+        'info',
+      );
+    },
     onToggleTheme() {
       currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
       saveTheme(currentTheme);
@@ -330,8 +380,11 @@ const loggerView = createLoggerView(loggerContainer, {
       switch (snapshot.nextAction) {
         case 'CHARGE': {
           audioAlert.resetSession();
+          lastHandledAutoEventId = 0;
           if (sourceMode === 'MOCK') {
-            mockSerial.startRoast();
+            if (!mockSerial.isSimulatingRoast()) {
+              mockSerial.startRoast();
+            }
             if (mockSerial.getState() !== 'POLLING') {
               mockSerial.startPolling();
             }
@@ -364,11 +417,23 @@ const loggerView = createLoggerView(loggerContainer, {
         }
         case 'DROP':
           if (roastEngine.markDrop()) {
-            loggerView.showToast('DROP tercatat! Sesi selesai.', 'info');
+            const after = roastEngine.getSnapshot();
+            loggerView.showToast(
+              after.state === 'COOLING'
+                ? 'DROP tercatat! Memasuki mode COOLING.'
+                : 'DROP tercatat! Sesi selesai.',
+              'info',
+            );
+          }
+          break;
+        case 'COOL_END':
+          if (roastEngine.finishCooling()) {
+            loggerView.showToast('SESI SELESAI.', 'info');
           }
           break;
         case 'NEW_ROAST':
           audioAlert.resetSession();
+          lastHandledAutoEventId = 0;
           roastEngine.resetForNewRoast();
           if (sourceMode === 'MOCK') {
             mockSerial.resetToPreheat();
@@ -386,9 +451,11 @@ const loggerView = createLoggerView(loggerContainer, {
         return;
       }
       if (undone === 'FC_START') {
+        // Keep fcReminderSpoken true to prevent voice spam if BT stays >= reminder temp.
         audioAlert.resetPostFcGuards();
       } else if (undone === 'CHARGE') {
         audioAlert.resetSession();
+        lastHandledAutoEventId = 0;
         if (sourceMode === 'MOCK') {
           mockSerial.resetToPreheat();
         }
@@ -407,6 +474,7 @@ const loggerView = createLoggerView(loggerContainer, {
     },
     onStopConfirm() {
       audioAlert.resetSession();
+      lastHandledAutoEventId = 0;
       roastEngine.stopRoast();
       if (sourceMode === 'MOCK') {
         mockSerial.resetToPreheat();
@@ -547,8 +615,8 @@ async function connectDevice(device: SerialDeviceInfo): Promise<void> {
 
   try {
     await serialClient.connect(device.deviceId);
-    // Automatically switch to LIVE mode when user connects a physical adapter.
-    if (sourceMode !== 'LIVE' && roastEngine.getSnapshot().state !== 'ROASTING') {
+    const st = roastEngine.getSnapshot().state;
+    if (sourceMode !== 'LIVE' && st !== 'ROASTING' && st !== 'COOLING') {
       mockSerial.stopPolling();
       sourceMode = 'LIVE';
       syncSourceStatus();
@@ -561,7 +629,6 @@ async function connectDevice(device: SerialDeviceInfo): Promise<void> {
 // Initial bootstrap
 loggerView.setSnapshot(roastEngine.getSnapshot());
 if (!isAndroidNative) {
-  // In Web Preview start mock preheat automatically so the chart UI is immediately usable.
   mockSerial.startPolling();
 }
 syncSourceStatus();

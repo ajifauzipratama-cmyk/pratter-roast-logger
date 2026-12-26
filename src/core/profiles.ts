@@ -32,7 +32,23 @@ export interface ModbusConfig {
   targetDtrPct: number;
   rorWindowSec: RorWindowSec;
   audioAlertEnabled: boolean;
+  // v0.3.1-stage3 Auto-Events settings
+  autoChargeEnabled: boolean;
+  autoChargeMinPreheatC: number;
+  autoChargeDropC: number;
+  autoChargeWindowSec: number;
+  autoDryEndEnabled: boolean;
+  autoDryEndTempC: number;
+  autoFcReminderEnabled: boolean;
+  autoFcReminderTempC: number;
+  autoFcEnabled: boolean;
+  autoFcTempC: number;
   autoDropEnabled: boolean;
+  autoDropRequireFc: boolean;
+  autoDropMinSec: number;
+  autoDropDropC: number;
+  autoDropWindowSec: number;
+  autoEndDelaySec: number;
 }
 
 export interface PresetDefinition {
@@ -43,6 +59,25 @@ export interface PresetDefinition {
 }
 
 const STORAGE_KEY = 'pratter-roast-logger.modbus-config.v1';
+
+const DEFAULT_AUTO_EVENTS = {
+  autoChargeEnabled: true,
+  autoChargeMinPreheatC: 130,
+  autoChargeDropC: 4.0,
+  autoChargeWindowSec: 4,
+  autoDryEndEnabled: true,
+  autoDryEndTempC: 150,
+  autoFcReminderEnabled: true,
+  autoFcReminderTempC: 193,
+  autoFcEnabled: false,
+  autoFcTempC: 195,
+  autoDropEnabled: true,
+  autoDropRequireFc: true,
+  autoDropMinSec: 180,
+  autoDropDropC: 5.0,
+  autoDropWindowSec: 3,
+  autoEndDelaySec: 15,
+};
 
 export const PRESET_BASIC_AUTONICS: ModbusConfig = {
   presetId: 'pratter-basic-autonics',
@@ -64,7 +99,7 @@ export const PRESET_BASIC_AUTONICS: ModbusConfig = {
   targetDtrPct: 18,
   rorWindowSec: 30,
   audioAlertEnabled: true,
-  autoDropEnabled: false,
+  ...DEFAULT_AUTO_EVENTS,
 };
 
 export const PRESET_PLC_READONLY: ModbusConfig = {
@@ -87,7 +122,7 @@ export const PRESET_PLC_READONLY: ModbusConfig = {
   targetDtrPct: 18,
   rorWindowSec: 30,
   audioAlertEnabled: true,
-  autoDropEnabled: false,
+  ...DEFAULT_AUTO_EVENTS,
 };
 
 export const MODBUS_PRESETS: readonly PresetDefinition[] = [
@@ -141,6 +176,10 @@ function clampNumber(
   return Math.min(max, Math.max(min, Math.round(num * 10) / 10));
 }
 
+function readBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
 export function getPresetConfig(
   presetId: PresetId,
   current?: ModbusConfig,
@@ -157,12 +196,27 @@ export function getPresetConfig(
             presetId: 'custom' as const,
           };
 
-  // Preserve user logger / Smart Assist preferences when switching hardware presets.
+  // Preserve user logger / Smart Assist / Auto-Events preferences when switching hardware presets.
   if (current && presetId !== 'custom') {
     base.targetDtrPct = current.targetDtrPct;
     base.rorWindowSec = current.rorWindowSec;
     base.audioAlertEnabled = current.audioAlertEnabled;
+    base.autoChargeEnabled = current.autoChargeEnabled;
+    base.autoChargeMinPreheatC = current.autoChargeMinPreheatC;
+    base.autoChargeDropC = current.autoChargeDropC;
+    base.autoChargeWindowSec = current.autoChargeWindowSec;
+    base.autoDryEndEnabled = current.autoDryEndEnabled;
+    base.autoDryEndTempC = current.autoDryEndTempC;
+    base.autoFcReminderEnabled = current.autoFcReminderEnabled;
+    base.autoFcReminderTempC = current.autoFcReminderTempC;
+    base.autoFcEnabled = current.autoFcEnabled;
+    base.autoFcTempC = current.autoFcTempC;
     base.autoDropEnabled = current.autoDropEnabled;
+    base.autoDropRequireFc = current.autoDropRequireFc;
+    base.autoDropMinSec = current.autoDropMinSec;
+    base.autoDropDropC = current.autoDropDropC;
+    base.autoDropWindowSec = current.autoDropWindowSec;
+    base.autoEndDelaySec = current.autoEndDelaySec;
   }
 
   return base;
@@ -209,7 +263,11 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       : base.divider;
 
   const rorWindowSec: RorWindowSec =
-    input.rorWindowSec === 60 ? 60 : input.rorWindowSec === 30 ? 30 : base.rorWindowSec;
+    input.rorWindowSec === 60
+      ? 60
+      : input.rorWindowSec === 30
+        ? 30
+        : base.rorWindowSec;
 
   return {
     presetId,
@@ -236,19 +294,70 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       1000,
       base.turnaroundDelayMs,
     ),
-    signed: typeof input.signed === 'boolean' ? input.signed : base.signed,
-    enableEt:
-      typeof input.enableEt === 'boolean' ? input.enableEt : base.enableEt,
+    signed: readBool(input.signed, base.signed),
+    enableEt: readBool(input.enableEt, base.enableEt),
     targetDtrPct: clampNumber(input.targetDtrPct, 5, 40, base.targetDtrPct),
     rorWindowSec,
-    audioAlertEnabled:
-      typeof input.audioAlertEnabled === 'boolean'
-        ? input.audioAlertEnabled
-        : base.audioAlertEnabled,
-    autoDropEnabled:
-      typeof input.autoDropEnabled === 'boolean'
-        ? input.autoDropEnabled
-        : base.autoDropEnabled,
+    audioAlertEnabled: readBool(input.audioAlertEnabled, base.audioAlertEnabled),
+    autoChargeEnabled: readBool(input.autoChargeEnabled, base.autoChargeEnabled),
+    autoChargeMinPreheatC: clampNumber(
+      input.autoChargeMinPreheatC,
+      80,
+      250,
+      base.autoChargeMinPreheatC,
+    ),
+    autoChargeDropC: clampNumber(
+      input.autoChargeDropC,
+      2,
+      15,
+      base.autoChargeDropC,
+    ),
+    autoChargeWindowSec: clampInt(
+      input.autoChargeWindowSec,
+      2,
+      10,
+      base.autoChargeWindowSec,
+    ),
+    autoDryEndEnabled: readBool(input.autoDryEndEnabled, base.autoDryEndEnabled),
+    autoDryEndTempC: clampNumber(
+      input.autoDryEndTempC,
+      120,
+      180,
+      base.autoDryEndTempC,
+    ),
+    autoFcReminderEnabled: readBool(
+      input.autoFcReminderEnabled,
+      base.autoFcReminderEnabled,
+    ),
+    autoFcReminderTempC: clampNumber(
+      input.autoFcReminderTempC,
+      170,
+      215,
+      base.autoFcReminderTempC,
+    ),
+    autoFcEnabled: readBool(input.autoFcEnabled, base.autoFcEnabled),
+    autoFcTempC: clampNumber(input.autoFcTempC, 175, 220, base.autoFcTempC),
+    autoDropEnabled: readBool(input.autoDropEnabled, base.autoDropEnabled),
+    autoDropRequireFc: readBool(input.autoDropRequireFc, base.autoDropRequireFc),
+    autoDropMinSec: clampInt(
+      input.autoDropMinSec,
+      60,
+      900,
+      base.autoDropMinSec,
+    ),
+    autoDropDropC: clampNumber(input.autoDropDropC, 2, 20, base.autoDropDropC),
+    autoDropWindowSec: clampInt(
+      input.autoDropWindowSec,
+      1,
+      10,
+      base.autoDropWindowSec,
+    ),
+    autoEndDelaySec: clampInt(
+      input.autoEndDelaySec,
+      0,
+      300,
+      base.autoEndDelaySec,
+    ),
   };
 }
 

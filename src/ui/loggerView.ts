@@ -27,6 +27,7 @@ export type ThemeMode = 'dark' | 'light';
 export interface LoggerViewHandlers {
   onToggleSource: () => void;
   onSelectMockSpeed: (speed: MockSpeed) => void;
+  onSimulateCharge: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onOpenDiagnostics: () => void;
@@ -43,7 +44,8 @@ export interface LoggerViewController {
     mode: SourceMode;
     connectionState: ConnectionState;
     mockSpeed: MockSpeed;
-    roasting: boolean;
+    roastState: RoastSnapshot['state'];
+    autoChargeEnabled: boolean;
     errorMessage: string | null;
   }) => void;
   setEnableEt: (enabled: boolean) => void;
@@ -135,7 +137,8 @@ function createEventMarkersPlugin(state: MarkerPluginState): Plugin<'line'> {
         ctx.stroke();
 
         // Inline pill label staggered slightly near top of chart area
-        const text = `${ev.label} ${ev.bt.toFixed(0)}°`;
+        const autoMark = ev.source === 'auto' ? '*' : '';
+        const text = `${ev.label}${autoMark} ${ev.bt.toFixed(0)}°`;
         const metrics = ctx.measureText(text);
         const pillW = metrics.width + 10;
         const pillH = 17;
@@ -238,6 +241,19 @@ export function createLoggerView(
     speedGroup.append(btn);
   });
 
+  const pourBeansBtn = document.createElement('button');
+  pourBeansBtn.type = 'button';
+  pourBeansBtn.className =
+    'hidden cursor-pointer rounded-md border border-sky-500/60 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-bold text-sky-300 transition hover:bg-sky-500/25';
+  pourBeansBtn.textContent = 'Tuang Biji';
+  pourBeansBtn.title = 'Simulasikan penurunan suhu Charge untuk uji Auto-Charge';
+  pourBeansBtn.addEventListener('click', () => handlers.onSimulateCharge());
+
+  const coolingPill = document.createElement('span');
+  coolingPill.className =
+    'font-mono-tech hidden rounded-md border border-cyan-500/60 bg-cyan-950/70 px-2.5 py-0.5 text-[11px] font-bold text-cyan-300';
+  coolingPill.textContent = 'COOLING 15s';
+
   const connectUsbShortcutBtn = document.createElement('button');
   connectUsbShortcutBtn.type = 'button';
   connectUsbShortcutBtn.className =
@@ -250,7 +266,14 @@ export function createLoggerView(
     'font-mono-tech theme-text-muted hidden text-[11px] xl:inline';
   versionTag.textContent = version;
 
-  headLeft.append(sourceBtn, speedGroup, connectUsbShortcutBtn, versionTag);
+  headLeft.append(
+    sourceBtn,
+    speedGroup,
+    pourBeansBtn,
+    coolingPill,
+    connectUsbShortcutBtn,
+    versionTag,
+  );
 
   // Center compact phase metrics
   const headMetrics = document.createElement('div');
@@ -918,12 +941,20 @@ export function createLoggerView(
     mode: SourceMode;
     connectionState: ConnectionState;
     mockSpeed: MockSpeed;
-    roasting: boolean;
+    roastState: RoastSnapshot['state'];
+    autoChargeEnabled: boolean;
     errorMessage: string | null;
   }): void {
-    const { mode, connectionState, mockSpeed, roasting, errorMessage } = params;
+    const {
+      mode,
+      connectionState,
+      mockSpeed,
+      roastState,
+      autoChargeEnabled,
+      errorMessage,
+    } = params;
 
-    sourceBtn.disabled = roasting;
+    sourceBtn.disabled = roastState === 'ROASTING' || roastState === 'COOLING';
 
     if (errorMessage) {
       sourceBtn.textContent = '⚠ ERROR';
@@ -964,6 +995,11 @@ export function createLoggerView(
       speedGroup.classList.add('hidden');
       speedGroup.classList.remove('flex');
     }
+
+    // Show "Tuang Biji" pill ONLY in MOCK + IDLE + autoChargeEnabled
+    const showPourBtn =
+      mode === 'MOCK' && roastState === 'IDLE' && autoChargeEnabled;
+    pourBeansBtn.classList.toggle('hidden', !showPourBtn);
 
     // Quick shortcut button to connect USB when LIVE & disconnected
     const showUsbShortcut =
@@ -1051,6 +1087,14 @@ export function createLoggerView(
       dtrCard.classList.remove('flex');
     }
 
+    // COOLING countdown pill in header
+    if (snapshot.state === 'COOLING') {
+      coolingPill.classList.remove('hidden');
+      coolingPill.textContent = `COOLING ${snapshot.coolingRemainingSec ?? 0}s`;
+    } else {
+      coolingPill.classList.add('hidden');
+    }
+
     // Footer buttons state
     undoBtn.disabled = !snapshot.canUndo;
     stopBtn.disabled = snapshot.state === 'IDLE';
@@ -1067,14 +1111,25 @@ export function createLoggerView(
           'col-span-9 min-h-[60px] cursor-pointer rounded-lg bg-amber-500 px-4 text-lg font-extrabold tracking-wide text-zinc-950 transition hover:bg-amber-400 active:scale-[0.99] sm:col-span-6';
         break;
       case 'FC_START':
-        primaryBtn.textContent = 'FC START';
-        primaryBtn.className =
-          'col-span-9 min-h-[60px] cursor-pointer rounded-lg bg-rose-500 px-4 text-lg font-extrabold tracking-wide text-white transition hover:bg-rose-400 active:scale-[0.99] sm:col-span-6';
+        if (snapshot.fcReminderActive) {
+          primaryBtn.textContent = 'FC START — Sudah FC?';
+          primaryBtn.className =
+            'fc-reminder-pulse col-span-9 min-h-[60px] cursor-pointer rounded-lg bg-rose-500 px-4 text-lg font-extrabold tracking-wide text-white transition hover:bg-rose-400 active:scale-[0.99] sm:col-span-6';
+        } else {
+          primaryBtn.textContent = 'FC START';
+          primaryBtn.className =
+            'col-span-9 min-h-[60px] cursor-pointer rounded-lg bg-rose-500 px-4 text-lg font-extrabold tracking-wide text-white transition hover:bg-rose-400 active:scale-[0.99] sm:col-span-6';
+        }
         break;
       case 'DROP':
         primaryBtn.textContent = 'DROP';
         primaryBtn.className =
           'col-span-9 min-h-[60px] cursor-pointer rounded-lg bg-emerald-500 px-4 text-lg font-extrabold tracking-wide text-zinc-950 transition hover:bg-emerald-400 active:scale-[0.99] sm:col-span-6';
+        break;
+      case 'COOL_END':
+        primaryBtn.textContent = 'COOL END';
+        primaryBtn.className =
+          'col-span-9 min-h-[60px] cursor-pointer rounded-lg bg-cyan-500 px-4 text-lg font-extrabold tracking-wide text-zinc-950 transition hover:bg-cyan-400 active:scale-[0.99] sm:col-span-6';
         break;
       case 'NEW_ROAST':
         primaryBtn.textContent = 'NEW ROAST';

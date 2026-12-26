@@ -97,7 +97,7 @@ function createToggleRow(
   const input = document.createElement('input');
   input.id = id;
   input.type = 'checkbox';
-  input.className = 'h-5 w-5 cursor-pointer accent-amber-500';
+  input.className = 'h-5 w-5 shrink-0 cursor-pointer accent-amber-500';
 
   row.append(label, input);
   return { row, input };
@@ -127,7 +127,7 @@ export function createSettingsModal(
   const title = document.createElement('h2');
   title.id = 'settings-modal-title';
   title.className = 'text-base font-bold text-zinc-100';
-  title.textContent = 'Pengaturan Modbus & Smart Assist';
+  title.textContent = 'Pengaturan Modbus, Smart Assist & Auto-Events';
   const sub = document.createElement('p');
   sub.className = 'text-xs text-zinc-400';
   sub.textContent = 'READ-ONLY: Hanya Function Code 0x03 & 0x04 yang diizinkan.';
@@ -211,7 +211,7 @@ export function createSettingsModal(
   const audioToggle = createToggleRow(
     'cfg-audio-alert',
     'Audio Alert (TTS / Beep)',
-    'Umumkan FC Start, 30s & 15s ke drop, target drop, dan beep Crash/Flick.',
+    'Umumkan Auto-Event, Pengingat FC, countdown drop, dan beep Crash/Flick.',
   );
   audioToggle.row.classList.add('flex-1', 'min-w-[220px]');
 
@@ -225,15 +225,111 @@ export function createSettingsModal(
   });
   audioRowWrap.append(audioToggle.row, testAudioBtn);
 
-  const autoDropToggle = createToggleRow(
-    'cfg-auto-drop',
-    'Auto-Drop (beta)',
-    'Drop otomatis jika durasi > 3 menit dan BT anjlok > 5°C dalam ≤ 3 detik.',
+  smartBox.append(smartTitle, etToggle.row, smartGrid, audioRowWrap);
+
+  // === Section B: Auto-Events (v0.3.1-stage3) ===
+  const autoBox = document.createElement('div');
+  autoBox.className =
+    'space-y-3 rounded-md border border-cyan-500/35 bg-[#0f1318] p-3.5';
+
+  const autoTitle = document.createElement('h3');
+  autoTitle.className =
+    'text-xs font-semibold uppercase tracking-wider text-cyan-400';
+  autoTitle.textContent = 'Auto-Events (Deteksi Otomatis & Backdate)';
+
+  // Auto-Charge
+  const autoChargeToggle = createToggleRow(
+    'cfg-auto-charge',
+    'Auto-Charge (+ Backdate)',
+    'Deteksi penurunan BT tajam dari suhu preheat dan tarik mundur ke titik puncak.',
+  );
+  const autoChargeMinInput = createNumberInput('cfg-ac-min', 80, 250, 1);
+  const autoChargeDropInput = createNumberInput('cfg-ac-drop', 2, 15, 0.5);
+  const autoChargeWinInput = createNumberInput('cfg-ac-win', 2, 10, 1);
+  const autoChargeGrid = document.createElement('div');
+  autoChargeGrid.className = 'grid grid-cols-1 gap-2.5 sm:grid-cols-3';
+  autoChargeGrid.append(
+    wrapField('Min Preheat (°C)', autoChargeMinInput),
+    wrapField('Drop ≥ (°C)', autoChargeDropInput),
+    wrapField('Jendela (detik)', autoChargeWinInput),
   );
 
-  smartBox.append(smartTitle, etToggle.row, smartGrid, audioRowWrap, autoDropToggle.row);
+  // Auto-Dry End
+  const autoDryEndToggle = createToggleRow(
+    'cfg-auto-de',
+    'Auto-Dry End (pasca-TP)',
+    'Tandai DE otomatis saat BT naik melewati ambang suhu setelah Turning Point.',
+  );
+  const autoDryEndTempInput = createNumberInput('cfg-de-temp', 120, 180, 0.5);
 
-  // === Section B: Preset & Serial Line ===
+  // FC Reminder & Optional Auto-FC
+  const autoFcRemToggle = createToggleRow(
+    'cfg-fc-rem',
+    'Pengingat FC Semi-Otomatis',
+    'Sorot tombol "Sudah FC?" & bunyikan pengingat 1x (tanpa mencatat FC otomatis).',
+  );
+  const autoFcRemTempInput = createNumberInput('cfg-fc-rem-temp', 170, 215, 0.5);
+
+  const autoFcToggle = createToggleRow(
+    'cfg-auto-fc',
+    'Auto FC Start (opsional)',
+    'Mati secara default karena suhu FC berbeda tiap jenis biji kopi.',
+  );
+  const autoFcTempInput = createNumberInput('cfg-fc-temp', 175, 220, 0.5);
+
+  const midTempGrid = document.createElement('div');
+  midTempGrid.className = 'grid grid-cols-1 gap-2.5 sm:grid-cols-3';
+  midTempGrid.append(
+    wrapField('Suhu Dry End (°C)', autoDryEndTempInput),
+    wrapField('Suhu Pengingat FC (°C)', autoFcRemTempInput),
+    wrapField('Suhu Auto FC (°C)', autoFcTempInput),
+  );
+
+  // Auto-Drop & Auto-End (COOLING)
+  const autoDropToggle = createToggleRow(
+    'cfg-auto-drop',
+    'Auto-Drop (+ Backdate)',
+    'Deteksi dump drop tajam di akhir sangrai dan tarik mundur ke suhu puncak.',
+  );
+  const autoDropReqFcToggle = createToggleRow(
+    'cfg-ad-req-fc',
+    'Wajib FC sebelum Auto-Drop',
+    'Mencegah drop palsu sebelum First Crack tercatat.',
+  );
+  const autoDropMinSecInput = createNumberInput('cfg-ad-min-sec', 60, 900, 10);
+  const autoDropDropInput = createNumberInput('cfg-ad-drop', 2, 20, 0.5);
+  const autoDropWinInput = createNumberInput('cfg-ad-win', 1, 10, 1);
+  const autoEndDelayInput = createNumberInput('cfg-auto-end-sec', 0, 300, 5);
+
+  const autoDropGrid = document.createElement('div');
+  autoDropGrid.className = 'grid grid-cols-2 gap-2.5 sm:grid-cols-4';
+  autoDropGrid.append(
+    wrapField('Min Durasi (dtk)', autoDropMinSecInput),
+    wrapField('Drop ≥ (°C)', autoDropDropInput),
+    wrapField('Jendela (dtk)', autoDropWinInput),
+    wrapField('Auto-End Cooling (dtk)', autoEndDelayInput),
+  );
+
+  const autoNote = document.createElement('p');
+  autoNote.className = 'text-[11px] leading-relaxed text-zinc-400';
+  autoNote.textContent =
+    'Catatan: Auto FC Start dimatikan secara default karena suhu FC berbeda tiap biji. Auto-End = 0 detik berarti sesi langsung selesai (FINISHED) saat DROP.';
+
+  autoBox.append(
+    autoTitle,
+    autoChargeToggle.row,
+    autoChargeGrid,
+    autoDryEndToggle.row,
+    autoFcRemToggle.row,
+    autoFcToggle.row,
+    midTempGrid,
+    autoDropToggle.row,
+    autoDropReqFcToggle.row,
+    autoDropGrid,
+    autoNote,
+  );
+
+  // === Section C: Preset & Serial Line ===
   const presetSelect = createSelect(
     'cfg-preset',
     MODBUS_PRESETS.map((p) => ({ value: p.id, label: p.label })),
@@ -358,6 +454,7 @@ export function createSettingsModal(
   body.append(
     errorBanner,
     smartBox,
+    autoBox,
     wrapField('Preset Mesin Modbus', presetSelect),
     serialGrid,
     regBox,
@@ -389,6 +486,27 @@ export function createSettingsModal(
 
   let activeSnapshot: ModbusConfig | null = null;
 
+  function readAutoFieldsFromInputs() {
+    return {
+      autoChargeEnabled: autoChargeToggle.input.checked,
+      autoChargeMinPreheatC: Number(autoChargeMinInput.value),
+      autoChargeDropC: Number(autoChargeDropInput.value),
+      autoChargeWindowSec: Number(autoChargeWinInput.value),
+      autoDryEndEnabled: autoDryEndToggle.input.checked,
+      autoDryEndTempC: Number(autoDryEndTempInput.value),
+      autoFcReminderEnabled: autoFcRemToggle.input.checked,
+      autoFcReminderTempC: Number(autoFcRemTempInput.value),
+      autoFcEnabled: autoFcToggle.input.checked,
+      autoFcTempC: Number(autoFcTempInput.value),
+      autoDropEnabled: autoDropToggle.input.checked,
+      autoDropRequireFc: autoDropReqFcToggle.input.checked,
+      autoDropMinSec: Number(autoDropMinSecInput.value),
+      autoDropDropC: Number(autoDropDropInput.value),
+      autoDropWindowSec: Number(autoDropWinInput.value),
+      autoEndDelaySec: Number(autoEndDelayInput.value),
+    };
+  }
+
   function applyToInputs(cfg: ModbusConfig): void {
     presetSelect.value = cfg.presetId;
     baudSelect.value = String(cfg.baudRate);
@@ -408,7 +526,24 @@ export function createSettingsModal(
     targetDtrInput.value = String(cfg.targetDtrPct);
     rorWindowSelect.value = String(cfg.rorWindowSec);
     audioToggle.input.checked = cfg.audioAlertEnabled;
+
+    autoChargeToggle.input.checked = cfg.autoChargeEnabled;
+    autoChargeMinInput.value = String(cfg.autoChargeMinPreheatC);
+    autoChargeDropInput.value = String(cfg.autoChargeDropC);
+    autoChargeWinInput.value = String(cfg.autoChargeWindowSec);
+    autoDryEndToggle.input.checked = cfg.autoDryEndEnabled;
+    autoDryEndTempInput.value = String(cfg.autoDryEndTempC);
+    autoFcRemToggle.input.checked = cfg.autoFcReminderEnabled;
+    autoFcRemTempInput.value = String(cfg.autoFcReminderTempC);
+    autoFcToggle.input.checked = cfg.autoFcEnabled;
+    autoFcTempInput.value = String(cfg.autoFcTempC);
     autoDropToggle.input.checked = cfg.autoDropEnabled;
+    autoDropReqFcToggle.input.checked = cfg.autoDropRequireFc;
+    autoDropMinSecInput.value = String(cfg.autoDropMinSec);
+    autoDropDropInput.value = String(cfg.autoDropDropC);
+    autoDropWinInput.value = String(cfg.autoDropWindowSec);
+    autoEndDelayInput.value = String(cfg.autoEndDelaySec);
+
     syncEtFieldHint();
   }
 
@@ -430,7 +565,7 @@ export function createSettingsModal(
         targetDtrPct: Number(targetDtrInput.value) || 18,
         rorWindowSec: Number(rorWindowSelect.value) === 60 ? 60 : 30,
         audioAlertEnabled: audioToggle.input.checked,
-        autoDropEnabled: autoDropToggle.input.checked,
+        ...readAutoFieldsFromInputs(),
       });
       applyToInputs(next);
     }
@@ -470,6 +605,7 @@ export function createSettingsModal(
     const timeoutMs = Number(timeoutInput.value);
     const turnaroundDelayMs = Number(turnaroundInput.value);
     const targetDtrPct = Number(targetDtrInput.value);
+    const auto = readAutoFieldsFromInputs();
 
     if (
       !Number.isInteger(btSlaveId) ||
@@ -497,6 +633,96 @@ export function createSettingsModal(
 
     if (!Number.isFinite(targetDtrPct) || targetDtrPct < 5 || targetDtrPct > 40) {
       showError('Target DTR% harus antara 5% hingga 40%.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoChargeMinPreheatC) ||
+      auto.autoChargeMinPreheatC < 80 ||
+      auto.autoChargeMinPreheatC > 250
+    ) {
+      showError('Min Preheat Auto-Charge harus antara 80–250 °C.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoChargeDropC) ||
+      auto.autoChargeDropC < 2 ||
+      auto.autoChargeDropC > 15
+    ) {
+      showError('Drop Auto-Charge harus antara 2–15 °C.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoChargeWindowSec) ||
+      auto.autoChargeWindowSec < 2 ||
+      auto.autoChargeWindowSec > 10
+    ) {
+      showError('Jendela Auto-Charge harus antara 2–10 detik.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoDryEndTempC) ||
+      auto.autoDryEndTempC < 120 ||
+      auto.autoDryEndTempC > 180
+    ) {
+      showError('Suhu Auto-Dry End harus antara 120–180 °C.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoFcReminderTempC) ||
+      auto.autoFcReminderTempC < 170 ||
+      auto.autoFcReminderTempC > 215
+    ) {
+      showError('Suhu Pengingat FC harus antara 170–215 °C.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoFcTempC) ||
+      auto.autoFcTempC < 175 ||
+      auto.autoFcTempC > 220
+    ) {
+      showError('Suhu Auto FC harus antara 175–220 °C.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoDropMinSec) ||
+      auto.autoDropMinSec < 60 ||
+      auto.autoDropMinSec > 900
+    ) {
+      showError('Min Durasi Auto-Drop harus antara 60–900 detik.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoDropDropC) ||
+      auto.autoDropDropC < 2 ||
+      auto.autoDropDropC > 20
+    ) {
+      showError('Drop Auto-Drop harus antara 2–20 °C.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoDropWindowSec) ||
+      auto.autoDropWindowSec < 1 ||
+      auto.autoDropWindowSec > 10
+    ) {
+      showError('Jendela Auto-Drop harus antara 1–10 detik.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoEndDelaySec) ||
+      auto.autoEndDelaySec < 0 ||
+      auto.autoEndDelaySec > 300
+    ) {
+      showError('Auto-End Cooling harus antara 0–300 detik.');
       return;
     }
 
@@ -543,7 +769,7 @@ export function createSettingsModal(
       targetDtrPct,
       rorWindowSec: Number(rorWindowSelect.value) === 60 ? 60 : (30 as RorWindowSec),
       audioAlertEnabled: audioToggle.input.checked,
-      autoDropEnabled: autoDropToggle.input.checked,
+      ...auto,
     });
 
     onSave(nextConfig);

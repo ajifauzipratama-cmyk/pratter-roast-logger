@@ -1,6 +1,8 @@
-export type RoastState = 'IDLE' | 'ROASTING' | 'FINISHED';
+export type RoastState = 'IDLE' | 'ROASTING' | 'COOLING' | 'FINISHED';
 
 export type RoastEventType = 'CHARGE' | 'TP' | 'DRY_END' | 'FC_START' | 'DROP';
+
+export type RoastEventSource = 'manual' | 'auto';
 
 export type RoastAnomaly = 'CRASH' | 'FLICK' | null;
 
@@ -10,7 +12,16 @@ export interface RoastEvent {
   timeSec: number;
   bt: number;
   et: number | null;
+  source?: RoastEventSource;
   auto?: boolean;
+}
+
+export interface AutoEventNotice {
+  id: number;
+  type: RoastEventType | 'COOL_END';
+  label: string;
+  bt: number | null;
+  timeSec: number;
 }
 
 export interface RoastNote {
@@ -59,8 +70,24 @@ export interface PhaseMetrics {
 export interface RoastEngineOptions {
   targetDtrPct: number;
   rorWindowSec: 30 | 60;
-  autoDropEnabled: boolean;
   enableEt: boolean;
+  // v0.3.1-stage3 Auto-Events options
+  autoChargeEnabled: boolean;
+  autoChargeMinPreheatC: number;
+  autoChargeDropC: number;
+  autoChargeWindowSec: number;
+  autoDryEndEnabled: boolean;
+  autoDryEndTempC: number;
+  autoFcReminderEnabled: boolean;
+  autoFcReminderTempC: number;
+  autoFcEnabled: boolean;
+  autoFcTempC: number;
+  autoDropEnabled: boolean;
+  autoDropRequireFc: boolean;
+  autoDropMinSec: number;
+  autoDropDropC: number;
+  autoDropWindowSec: number;
+  autoEndDelaySec: number;
 }
 
 export interface RoastSnapshot {
@@ -78,9 +105,19 @@ export interface RoastSnapshot {
   dtrTarget: DtrTargetInfo | null;
   anomaly: RoastAnomaly;
   anomalyReason: string | null;
-  nextAction: 'CHARGE' | 'DRY_END' | 'FC_START' | 'DROP' | 'NEW_ROAST';
+  nextAction:
+    | 'CHARGE'
+    | 'DRY_END'
+    | 'FC_START'
+    | 'DROP'
+    | 'COOL_END'
+    | 'NEW_ROAST';
   canUndo: boolean;
   autoDroppedThisSample: boolean;
+  lastAutoEvent: AutoEventNotice | null;
+  fcReminderActive: boolean;
+  fcReminderTriggeredThisSample: boolean;
+  coolingRemainingSec: number | null;
 }
 
 export interface RoastSummary {
@@ -96,7 +133,14 @@ export interface RoastSummary {
   samples15s: RoastPoint[];
 }
 
+interface IdleSample {
+  timestampMs: number;
+  bt: number;
+  et: number | null;
+}
+
 const DEFAULT_FC_TARGET_BT = 195.0;
+const IDLE_BUFFER_MAX_MS = 15_000;
 const TP_MIN_DROP_FROM_CHARGE = 3.0;
 const TP_RISE_CONFIRM_DELTA = 0.8;
 const TP_RISE_CONFIRM_SAMPLES = 3;
@@ -124,17 +168,26 @@ export class RoastEngine {
 
   private state: RoastState = 'IDLE';
   private chargeTimestampMs: number | null = null;
+  private dropTimestampMs: number | null = null;
   private lastTimestampMs: number | null = null;
   private lastBt: number | null = null;
   private lastEt: number | null = null;
   private lastRor: number | null = null;
   private elapsedSec = 0;
 
+  private idleBuffer: IdleSample[] = [];
   private points: RoastPoint[] = [];
   private rawRorHistory: Array<{ timeSec: number; value: number }> = [];
   private events: RoastEvent[] = [];
   private notes: RoastNote[] = [];
   private noteSeq = 1;
+  private autoEventSeq = 1;
+
+  // Anti-retrigger guard after UNDO
+  private suppressedAutoEvents: Set<RoastEventType> = new Set();
+
+  // Semi-auto FC reminder state
+  private fcReminderActive = false;
 
   // Auto-TP state
   private tpConfirmed = false;
@@ -155,8 +208,23 @@ export class RoastEngine {
     this.options = {
       targetDtrPct: clamp(options.targetDtrPct ?? 18, 5, 40),
       rorWindowSec: options.rorWindowSec === 60 ? 60 : 30,
-      autoDropEnabled: Boolean(options.autoDropEnabled),
       enableEt: Boolean(options.enableEt),
+      autoChargeEnabled: options.autoChargeEnabled ?? true,
+      autoChargeMinPreheatC: clamp(options.autoChargeMinPreheatC ?? 130, 80, 250),
+      autoChargeDropC: clamp(options.autoChargeDropC ?? 4.0, 2, 15),
+      autoChargeWindowSec: clamp(options.autoChargeWindowSec ?? 4, 2, 10),
+      autoDryEndEnabled: options.autoDryEndEnabled ?? true,
+      autoDryEndTempC: clamp(options.autoDryEndTempC ?? 150, 120, 180),
+      autoFcReminderEnabled: options.autoFcReminderEnabled ?? true,
+      autoFcReminderTempC: clamp(options.autoFcReminderTempC ?? 193, 170, 215),
+      autoFcEnabled: options.autoFcEnabled ?? false,
+      autoFcTempC: clamp(options.autoFcTempC ?? 195, 175, 220),
+      autoDropEnabled: options.autoDropEnabled ?? true,
+      autoDropRequireFc: options.autoDropRequireFc ?? true,
+      autoDropMinSec: clamp(options.autoDropMinSec ?? 180, 60, 900),
+      autoDropDropC: clamp(options.autoDropDropC ?? 5.0, 2, 20),
+      autoDropWindowSec: clamp(options.autoDropWindowSec ?? 3, 1, 10),
+      autoEndDelaySec: clamp(options.autoEndDelaySec ?? 15, 0, 300),
     };
   }
 
@@ -167,16 +235,76 @@ export class RoastEngine {
     if (next.rorWindowSec !== undefined) {
       this.options.rorWindowSec = next.rorWindowSec === 60 ? 60 : 30;
     }
+    if (next.enableEt !== undefined) {
+      this.options.enableEt = Boolean(next.enableEt);
+    }
+    if (next.autoChargeEnabled !== undefined) {
+      this.options.autoChargeEnabled = Boolean(next.autoChargeEnabled);
+    }
+    if (next.autoChargeMinPreheatC !== undefined) {
+      this.options.autoChargeMinPreheatC = clamp(next.autoChargeMinPreheatC, 80, 250);
+    }
+    if (next.autoChargeDropC !== undefined) {
+      this.options.autoChargeDropC = clamp(next.autoChargeDropC, 2, 15);
+    }
+    if (next.autoChargeWindowSec !== undefined) {
+      this.options.autoChargeWindowSec = clamp(next.autoChargeWindowSec, 2, 10);
+    }
+    if (next.autoDryEndEnabled !== undefined) {
+      this.options.autoDryEndEnabled = Boolean(next.autoDryEndEnabled);
+    }
+    if (next.autoDryEndTempC !== undefined) {
+      this.options.autoDryEndTempC = clamp(next.autoDryEndTempC, 120, 180);
+    }
+    if (next.autoFcReminderEnabled !== undefined) {
+      this.options.autoFcReminderEnabled = Boolean(next.autoFcReminderEnabled);
+    }
+    if (next.autoFcReminderTempC !== undefined) {
+      this.options.autoFcReminderTempC = clamp(next.autoFcReminderTempC, 170, 215);
+    }
+    if (next.autoFcEnabled !== undefined) {
+      this.options.autoFcEnabled = Boolean(next.autoFcEnabled);
+    }
+    if (next.autoFcTempC !== undefined) {
+      this.options.autoFcTempC = clamp(next.autoFcTempC, 175, 220);
+    }
     if (next.autoDropEnabled !== undefined) {
       this.options.autoDropEnabled = Boolean(next.autoDropEnabled);
     }
-    if (next.enableEt !== undefined) {
-      this.options.enableEt = Boolean(next.enableEt);
+    if (next.autoDropRequireFc !== undefined) {
+      this.options.autoDropRequireFc = Boolean(next.autoDropRequireFc);
+    }
+    if (next.autoDropMinSec !== undefined) {
+      this.options.autoDropMinSec = clamp(next.autoDropMinSec, 60, 900);
+    }
+    if (next.autoDropDropC !== undefined) {
+      this.options.autoDropDropC = clamp(next.autoDropDropC, 2, 20);
+    }
+    if (next.autoDropWindowSec !== undefined) {
+      this.options.autoDropWindowSec = clamp(next.autoDropWindowSec, 1, 10);
+    }
+    if (next.autoEndDelaySec !== undefined) {
+      this.options.autoEndDelaySec = clamp(next.autoEndDelaySec, 0, 300);
     }
   }
 
   private getEvent(type: RoastEventType): RoastEvent | undefined {
     return this.events.find((e) => e.type === type);
+  }
+
+  private createAutoNotice(
+    type: RoastEventType | 'COOL_END',
+    label: string,
+    bt: number | null,
+    timeSec: number,
+  ): AutoEventNotice {
+    return {
+      id: this.autoEventSeq++,
+      type,
+      label,
+      bt: bt !== null ? round1(bt) : null,
+      timeSec: round1(timeSec),
+    };
   }
 
   private resetTpTracker(): void {
@@ -202,13 +330,28 @@ export class RoastEngine {
     timestampMs: number;
   }): RoastSnapshot {
     const { bt, et, timestampMs } = reading;
+    const prevBt = this.lastBt;
     this.lastTimestampMs = timestampMs;
     this.lastBt = bt;
     this.lastEt = this.options.enableEt ? et : null;
 
     let autoDroppedThisSample = false;
+    let lastAutoEvent: AutoEventNotice | null = null;
+    let fcReminderTriggeredThisSample = false;
 
-    if (this.state === 'ROASTING' && this.chargeTimestampMs !== null) {
+    if (this.state === 'IDLE') {
+      // Keep 15s rolling buffer for Auto-Charge backdate
+      this.idleBuffer.push({ timestampMs, bt, et: this.lastEt });
+      const cutoff = timestampMs - IDLE_BUFFER_MAX_MS;
+      while (this.idleBuffer.length > 0 && this.idleBuffer[0].timestampMs < cutoff) {
+        this.idleBuffer.shift();
+      }
+
+      const autoChargeNotice = this.tryAutoCharge(timestampMs, bt);
+      if (autoChargeNotice) {
+        lastAutoEvent = autoChargeNotice;
+      }
+    } else if (this.state === 'ROASTING' && this.chargeTimestampMs !== null) {
       const timeSec = Math.max(0, (timestampMs - this.chargeTimestampMs) / 1000);
       this.elapsedSec = timeSec;
 
@@ -224,27 +367,260 @@ export class RoastEngine {
 
       this.updateAutoTp(timeSec, bt, this.lastEt);
 
-      // Optional Auto-Drop beta: only if enabled, >3 min elapsed, and sharp >5°C drop in <=3s
-      if (this.options.autoDropEnabled && timeSec > 180 && this.points.length >= 2) {
-        const recentWindow = this.points.filter(
-          (p) => timeSec - p.timeSec <= 3.0 && p.timeSec < timeSec,
+      const isRisingOrFlat = prevBt !== null && bt >= prevBt;
+
+      // Auto-Dry End (only after TP, before DE/FC)
+      if (
+        this.options.autoDryEndEnabled &&
+        this.tpConfirmed &&
+        !this.getEvent('DRY_END') &&
+        !this.getEvent('FC_START') &&
+        !this.suppressedAutoEvents.has('DRY_END') &&
+        isRisingOrFlat &&
+        bt >= this.options.autoDryEndTempC
+      ) {
+        this.insertEventSorted({
+          type: 'DRY_END',
+          label: EVENT_LABELS.DRY_END,
+          timeSec: round1(timeSec),
+          bt: round1(bt),
+          et: this.lastEt !== null ? round1(this.lastEt) : null,
+          source: 'auto',
+          auto: true,
+        });
+        lastAutoEvent = this.createAutoNotice(
+          'DRY_END',
+          'AUTO DRY END',
+          bt,
+          timeSec,
         );
-        if (recentWindow.length > 0) {
-          const maxRecentBt = Math.max(...recentWindow.map((p) => p.bt));
-          if (maxRecentBt - bt > 5.0) {
-            this.recordDrop(true);
-            autoDroppedThisSample = true;
-          }
+      }
+
+      // Semi-auto FC Reminder (visual + 1x voice, does NOT mark FC_START)
+      if (
+        this.options.autoFcReminderEnabled &&
+        this.tpConfirmed &&
+        !this.getEvent('FC_START') &&
+        !this.fcReminderActive &&
+        isRisingOrFlat &&
+        bt >= this.options.autoFcReminderTempC
+      ) {
+        this.fcReminderActive = true;
+        fcReminderTriggeredThisSample = true;
+      }
+
+      // Optional Auto-FC Start (default OFF)
+      if (
+        this.options.autoFcEnabled &&
+        this.tpConfirmed &&
+        !this.getEvent('FC_START') &&
+        !this.suppressedAutoEvents.has('FC_START') &&
+        isRisingOrFlat &&
+        bt >= this.options.autoFcTempC
+      ) {
+        this.recordFcStartInternal(timeSec, bt, this.lastEt, 'auto');
+        lastAutoEvent = this.createAutoNotice(
+          'FC_START',
+          'AUTO FC',
+          bt,
+          timeSec,
+        );
+      }
+
+      // Auto-Drop + Backdate to peak within window
+      const dropNotice = this.tryAutoDrop(timestampMs, timeSec, bt);
+      if (dropNotice) {
+        autoDroppedThisSample = true;
+        lastAutoEvent = dropNotice;
+      }
+    } else if (
+      this.state === 'COOLING' &&
+      this.chargeTimestampMs !== null &&
+      this.dropTimestampMs !== null
+    ) {
+      // Keep drawing cooling tail, while keeping `elapsedSec` LOCKED at DROP time.
+      const tailTimeSec = Math.max(0, (timestampMs - this.chargeTimestampMs) / 1000);
+      this.points.push({
+        timeSec: round1(tailTimeSec),
+        bt: round1(bt),
+        et: this.lastEt !== null ? round1(this.lastEt) : null,
+        ror: null,
+      });
+
+      const coolingElapsedSec = (timestampMs - this.dropTimestampMs) / 1000;
+      if (coolingElapsedSec >= this.options.autoEndDelaySec) {
+        this.state = 'FINISHED';
+        lastAutoEvent = this.createAutoNotice(
+          'COOL_END',
+          'SESI SELESAI',
+          bt,
+          this.elapsedSec,
+        );
+      }
+    }
+
+    return this.buildSnapshot({
+      autoDroppedThisSample,
+      lastAutoEvent,
+      fcReminderTriggeredThisSample,
+    });
+  }
+
+  private tryAutoCharge(
+    currentTimestampMs: number,
+    currentBt: number,
+  ): AutoEventNotice | null {
+    if (
+      !this.options.autoChargeEnabled ||
+      this.suppressedAutoEvents.has('CHARGE') ||
+      this.idleBuffer.length < 2
+    ) {
+      return null;
+    }
+
+    const windowMs = this.options.autoChargeWindowSec * 1000;
+    let peakIdx = -1;
+    let peakSample: IdleSample | null = null;
+
+    for (let i = 0; i < this.idleBuffer.length; i += 1) {
+      const sample = this.idleBuffer[i];
+      if (sample.timestampMs >= currentTimestampMs) {
+        continue;
+      }
+      const ageMs = currentTimestampMs - sample.timestampMs;
+      if (ageMs <= windowMs) {
+        if (!peakSample || sample.bt > peakSample.bt) {
+          peakSample = sample;
+          peakIdx = i;
         }
       }
     }
 
-    return this.buildSnapshot(autoDroppedThisSample);
+    if (!peakSample || peakIdx === -1) {
+      return null;
+    }
+
+    if (peakSample.bt < this.options.autoChargeMinPreheatC) {
+      return null;
+    }
+
+    if (peakSample.bt - currentBt < this.options.autoChargeDropC) {
+      return null;
+    }
+
+    // Backdate CHARGE to peak sample and replay intermediate buffer readings
+    const replaySamples = this.idleBuffer.slice(peakIdx);
+    this.idleBuffer = [];
+    this.suppressedAutoEvents.delete('DRY_END');
+    this.suppressedAutoEvents.delete('FC_START');
+    this.suppressedAutoEvents.delete('DROP');
+
+    this.state = 'ROASTING';
+    this.chargeTimestampMs = peakSample.timestampMs;
+    this.dropTimestampMs = null;
+    this.elapsedSec = 0;
+    this.lastRor = null;
+    this.fcReminderActive = false;
+    this.points = [];
+    this.rawRorHistory = [];
+    this.notes = [];
+    this.resetTpTracker();
+    this.resetPostFcTrackers();
+
+    this.events = [
+      {
+        type: 'CHARGE',
+        label: EVENT_LABELS.CHARGE,
+        timeSec: 0,
+        bt: round1(peakSample.bt),
+        et: peakSample.et !== null ? round1(peakSample.et) : null,
+        source: 'auto',
+        auto: true,
+      },
+    ];
+
+    for (const sample of replaySamples) {
+      const timeSec = Math.max(0, (sample.timestampMs - peakSample.timestampMs) / 1000);
+      this.elapsedSec = timeSec;
+      const ror = this.computeSmoothedRor(timeSec, sample.bt);
+      this.lastRor = ror;
+      this.points.push({
+        timeSec: round1(timeSec),
+        bt: round1(sample.bt),
+        et: sample.et !== null ? round1(sample.et) : null,
+        ror: ror !== null ? round1(ror) : null,
+      });
+      this.updateAutoTp(timeSec, sample.bt, sample.et);
+    }
+
+    return this.createAutoNotice('CHARGE', 'AUTO CHARGE', peakSample.bt, 0);
+  }
+
+  private tryAutoDrop(
+    currentTimestampMs: number,
+    currentTimeSec: number,
+    currentBt: number,
+  ): AutoEventNotice | null {
+    if (
+      !this.options.autoDropEnabled ||
+      this.suppressedAutoEvents.has('DROP') ||
+      currentTimeSec < this.options.autoDropMinSec
+    ) {
+      return null;
+    }
+
+    if (this.options.autoDropRequireFc && !this.getEvent('FC_START')) {
+      return null;
+    }
+
+    if (this.chargeTimestampMs === null || this.points.length < 2) {
+      return null;
+    }
+
+    let peakPoint: RoastPoint | null = null;
+    for (let i = 0; i < this.points.length; i += 1) {
+      const pt = this.points[i];
+      if (pt.timeSec >= currentTimeSec) {
+        continue;
+      }
+      if (currentTimeSec - pt.timeSec <= this.options.autoDropWindowSec) {
+        if (!peakPoint || pt.bt > peakPoint.bt) {
+          peakPoint = pt;
+        }
+      }
+    }
+
+    if (!peakPoint || peakPoint.bt - currentBt < this.options.autoDropDropC) {
+      return null;
+    }
+
+    const dropTimeSec = round1(peakPoint.timeSec);
+    const dropTimestampMs = this.chargeTimestampMs + Math.round(dropTimeSec * 1000);
+    this.dropTimestampMs = dropTimestampMs;
+    this.elapsedSec = dropTimeSec;
+
+    this.insertEventSorted({
+      type: 'DROP',
+      label: EVENT_LABELS.DROP,
+      timeSec: dropTimeSec,
+      bt: round1(peakPoint.bt),
+      et: peakPoint.et !== null ? round1(peakPoint.et) : null,
+      source: 'auto',
+      auto: true,
+    });
+
+    const coolingElapsedSec = (currentTimestampMs - dropTimestampMs) / 1000;
+    if (this.options.autoEndDelaySec > 0 && coolingElapsedSec < this.options.autoEndDelaySec) {
+      this.state = 'COOLING';
+    } else {
+      this.state = 'FINISHED';
+    }
+
+    return this.createAutoNotice('DROP', 'AUTO DROP', peakPoint.bt, dropTimeSec);
   }
 
   private computeSmoothedRor(timeSec: number, bt: number): number | null {
     const windowSec = this.options.rorWindowSec;
-    // Find sample closest to `timeSec - windowSec` (allow fallback down to 10s once roast gets going)
     const targetPastTime = timeSec - windowSec;
     let refPoint: RoastPoint | null = null;
 
@@ -260,7 +636,6 @@ export class RoastEngine {
           }
         }
       } else if (timeSec >= 10) {
-        // Early ramp window so RoR appears smoothly before full 30s/60s elapsed
         const earliest = this.points[0];
         if (timeSec - earliest.timeSec >= 10) {
           refPoint = earliest;
@@ -330,6 +705,7 @@ export class RoastEngine {
           timeSec: round1(this.tpMinTimeSec),
           bt: round1(this.tpMinBt),
           et: this.tpMinEt !== null ? round1(this.tpMinEt) : null,
+          source: 'auto',
           auto: true,
         });
       }
@@ -343,6 +719,29 @@ export class RoastEngine {
     this.events.sort((a, b) => a.timeSec - b.timeSec);
   }
 
+  private recordFcStartInternal(
+    timeSec: number,
+    bt: number,
+    et: number | null,
+    source: RoastEventSource,
+  ): void {
+    this.fcReminderActive = false;
+    this.resetPostFcTrackers();
+    if (this.lastRor !== null) {
+      this.postFcPeakRor = this.lastRor;
+      this.prevPostFcRor = this.lastRor;
+    }
+    this.insertEventSorted({
+      type: 'FC_START',
+      label: EVENT_LABELS.FC_START,
+      timeSec: round1(timeSec),
+      bt: round1(bt),
+      et: et !== null ? round1(et) : null,
+      source,
+      auto: source === 'auto',
+    });
+  }
+
   markCharge(): boolean {
     if (this.state !== 'IDLE') {
       return false;
@@ -351,10 +750,14 @@ export class RoastEngine {
       return false;
     }
 
+    this.suppressedAutoEvents.clear();
+    this.idleBuffer = [];
     this.state = 'ROASTING';
     this.chargeTimestampMs = this.lastTimestampMs;
+    this.dropTimestampMs = null;
     this.elapsedSec = 0;
     this.lastRor = null;
+    this.fcReminderActive = false;
     this.points = [
       {
         timeSec: 0,
@@ -371,6 +774,8 @@ export class RoastEngine {
         timeSec: 0,
         bt: round1(this.lastBt),
         et: this.lastEt !== null ? round1(this.lastEt) : null,
+        source: 'manual',
+        auto: false,
       },
     ];
     this.notes = [];
@@ -392,6 +797,8 @@ export class RoastEngine {
       timeSec: round1(this.elapsedSec),
       bt: round1(this.lastBt),
       et: this.lastEt !== null ? round1(this.lastEt) : null,
+      source: 'manual',
+      auto: false,
     });
     return true;
   }
@@ -403,50 +810,51 @@ export class RoastEngine {
     if (this.lastBt === null) {
       return false;
     }
-    this.resetPostFcTrackers();
-    if (this.lastRor !== null) {
-      this.postFcPeakRor = this.lastRor;
-      this.prevPostFcRor = this.lastRor;
-    }
-    this.insertEventSorted({
-      type: 'FC_START',
-      label: EVENT_LABELS.FC_START,
-      timeSec: round1(this.elapsedSec),
-      bt: round1(this.lastBt),
-      et: this.lastEt !== null ? round1(this.lastEt) : null,
-    });
-    return true;
-  }
-
-  private recordDrop(auto = false): boolean {
-    if (this.state !== 'ROASTING' || this.lastBt === null) {
-      return false;
-    }
-    this.state = 'FINISHED';
-    this.insertEventSorted({
-      type: 'DROP',
-      label: EVENT_LABELS.DROP,
-      timeSec: round1(this.elapsedSec),
-      bt: round1(this.lastBt),
-      et: this.lastEt !== null ? round1(this.lastEt) : null,
-      auto,
-    });
+    this.recordFcStartInternal(this.elapsedSec, this.lastBt, this.lastEt, 'manual');
     return true;
   }
 
   markDrop(): boolean {
-    return this.recordDrop(false);
+    if (this.state !== 'ROASTING' || this.lastBt === null || this.lastTimestampMs === null) {
+      return false;
+    }
+    const dropTimeSec = round1(this.elapsedSec);
+    this.dropTimestampMs = this.lastTimestampMs;
+    this.elapsedSec = dropTimeSec;
+    this.insertEventSorted({
+      type: 'DROP',
+      label: EVENT_LABELS.DROP,
+      timeSec: dropTimeSec,
+      bt: round1(this.lastBt),
+      et: this.lastEt !== null ? round1(this.lastEt) : null,
+      source: 'manual',
+      auto: false,
+    });
+    this.state = this.options.autoEndDelaySec > 0 ? 'COOLING' : 'FINISHED';
+    return true;
+  }
+
+  finishCooling(): boolean {
+    if (this.state !== 'COOLING') {
+      return false;
+    }
+    this.state = 'FINISHED';
+    return true;
   }
 
   stopRoast(): void {
     this.state = 'IDLE';
     this.chargeTimestampMs = null;
+    this.dropTimestampMs = null;
     this.elapsedSec = 0;
     this.lastRor = null;
+    this.idleBuffer = [];
     this.points = [];
     this.rawRorHistory = [];
     this.events = [];
     this.notes = [];
+    this.fcReminderActive = false;
+    this.suppressedAutoEvents.clear();
     this.resetTpTracker();
     this.resetPostFcTrackers();
   }
@@ -471,9 +879,15 @@ export class RoastEngine {
   }
 
   /**
-   * Safely undoes the latest manual event without deleting notes.
+   * Safely undoes the latest manual/auto event without deleting notes.
+   * Marks the undone event in `suppressedAutoEvents` to prevent immediate re-trigger.
    */
   undoLastEvent(): RoastEventType | null {
+    // Safety guard: never reopen a session that has no DROP (e.g. stopped via STOP).
+    if (this.state === 'FINISHED' && !this.getEvent('DROP')) {
+      return null;
+    }
+
     const manualOrder: RoastEventType[] = ['DROP', 'FC_START', 'DRY_END', 'CHARGE'];
     for (const type of manualOrder) {
       const idx = this.events.findIndex((e) => e.type === type);
@@ -481,20 +895,32 @@ export class RoastEngine {
         continue;
       }
       this.events.splice(idx, 1);
+      this.suppressedAutoEvents.add(type);
 
       if (type === 'DROP') {
+        this.dropTimestampMs = null;
         this.state = 'ROASTING';
+        if (this.chargeTimestampMs !== null && this.lastTimestampMs !== null) {
+          this.elapsedSec = Math.max(
+            0,
+            (this.lastTimestampMs - this.chargeTimestampMs) / 1000,
+          );
+        }
       } else if (type === 'FC_START') {
+        this.fcReminderActive = false;
         this.resetPostFcTrackers();
       } else if (type === 'CHARGE') {
         // Keep notes as requested by spec; clear curve & TP tracker.
         this.state = 'IDLE';
         this.chargeTimestampMs = null;
+        this.dropTimestampMs = null;
         this.elapsedSec = 0;
         this.lastRor = null;
+        this.idleBuffer = [];
         this.points = [];
         this.rawRorHistory = [];
         this.events = [];
+        this.fcReminderActive = false;
         this.resetTpTracker();
         this.resetPostFcTrackers();
       }
@@ -522,7 +948,11 @@ export class RoastEngine {
     }
 
     const drySec = de ? de.timeSec : totalSec;
-    const midSec = de ? (fc ? Math.max(0, fc.timeSec - de.timeSec) : Math.max(0, totalSec - de.timeSec)) : null;
+    const midSec = de
+      ? fc
+        ? Math.max(0, fc.timeSec - de.timeSec)
+        : Math.max(0, totalSec - de.timeSec)
+      : null;
     const devSec = fc ? Math.max(0, totalSec - fc.timeSec) : null;
 
     return {
@@ -578,7 +1008,7 @@ export class RoastEngine {
     const targetDropTimeSec = fc.timeSec / (1 - targetDtrPct / 100);
     const refSec = this.getEvent('DROP')?.timeSec ?? this.elapsedSec;
     const remainingSec = targetDropTimeSec - refSec;
-    const btNow = this.lastBt ?? fc.bt;
+    const btNow = this.getEvent('DROP')?.bt ?? this.lastBt ?? fc.bt;
     const rorNow = this.lastRor ?? 0;
     const projectedDropBt =
       remainingSec > 0 ? btNow + rorNow * (remainingSec / 60) : btNow;
@@ -612,7 +1042,6 @@ export class RoastEngine {
     const ror = this.lastRor;
     const timeSec = this.elapsedSec;
 
-    // Track post-FC peak & decline for Flick detection
     if (this.postFcPeakRor === null || ror > this.postFcPeakRor) {
       this.postFcPeakRor = ror;
     }
@@ -620,7 +1049,6 @@ export class RoastEngine {
       this.postFcHasDeclined = true;
     }
 
-    // 1. CRASH detection: sharp drop >= 4.5°C/m in last 30s OR RoR < 1.5°C/m
     const recent30 = this.points.filter(
       (p) => p.timeSec >= Math.max(fc.timeSec, timeSec - 30) && p.ror !== null,
     );
@@ -651,7 +1079,6 @@ export class RoastEngine {
       };
     }
 
-    // 2. FLICK detection: after decline post-FC, RoR rises >= 1.0°C/m consistently for >= 15s
     if (this.postFcHasDeclined) {
       const prev = this.prevPostFcRor ?? ror;
       if (ror >= prev - 0.05) {
@@ -678,9 +1105,24 @@ export class RoastEngine {
     return { anomaly: null, reason: null };
   }
 
+  private getCoolingRemainingSec(): number | null {
+    if (
+      this.state !== 'COOLING' ||
+      this.dropTimestampMs === null ||
+      this.lastTimestampMs === null
+    ) {
+      return null;
+    }
+    const elapsed = (this.lastTimestampMs - this.dropTimestampMs) / 1000;
+    return Math.max(0, Math.ceil(this.options.autoEndDelaySec - elapsed));
+  }
+
   private getNextAction(): RoastSnapshot['nextAction'] {
     if (this.state === 'IDLE') {
       return 'CHARGE';
+    }
+    if (this.state === 'COOLING') {
+      return 'COOL_END';
     }
     if (this.state === 'FINISHED') {
       return 'NEW_ROAST';
@@ -694,7 +1136,11 @@ export class RoastEngine {
     return 'DROP';
   }
 
-  private buildSnapshot(autoDroppedThisSample = false): RoastSnapshot {
+  private buildSnapshot(flags: {
+    autoDroppedThisSample: boolean;
+    lastAutoEvent: AutoEventNotice | null;
+    fcReminderTriggeredThisSample: boolean;
+  }): RoastSnapshot {
     const { anomaly, reason } = this.computeAnomaly();
     const hasManualEvent = this.events.some(
       (e) =>
@@ -721,17 +1167,22 @@ export class RoastEngine {
       anomalyReason: reason,
       nextAction: this.getNextAction(),
       canUndo: hasManualEvent,
-      autoDroppedThisSample,
+      autoDroppedThisSample: flags.autoDroppedThisSample,
+      lastAutoEvent: flags.lastAutoEvent,
+      fcReminderActive: this.fcReminderActive,
+      fcReminderTriggeredThisSample: flags.fcReminderTriggeredThisSample,
+      coolingRemainingSec: this.getCoolingRemainingSec(),
     };
   }
 
   getSnapshot(): RoastSnapshot {
-    return this.buildSnapshot(false);
+    return this.buildSnapshot({
+      autoDroppedThisSample: false,
+      lastAutoEvent: null,
+      fcReminderTriggeredThisSample: false,
+    });
   }
 
-  /**
-   * Produces a compact Stage-4-ready JSON summary (events, phases, notes, 15s samples).
-   */
   getRoastSummary(): RoastSummary {
     const drop = this.getEvent('DROP');
     const durationSec = round1(drop ? drop.timeSec : this.elapsedSec);
@@ -753,7 +1204,7 @@ export class RoastEngine {
     }
 
     return {
-      version: 'v0.3.0-stage3',
+      version: 'v0.3.1-stage3',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,

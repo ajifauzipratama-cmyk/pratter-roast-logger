@@ -1,4 +1,4 @@
-import type { RoastSnapshot } from './roastEngine.ts';
+import type { AutoEventNotice, RoastSnapshot } from './roastEngine.ts';
 
 function formatMinuteSecond(totalSec: number): string {
   const safe = Math.max(0, Math.round(totalSec));
@@ -13,10 +13,12 @@ export class AudioAlertManager {
 
   // Per-session anti-spam milestone guards
   private fcAnnounced = false;
+  private fcReminderSpoken = false;
   private warn30Sent = false;
   private warn15Sent = false;
   private dropTargetSent = false;
   private lastAnomalyAlertMs: number | null = null;
+  private lastAutoEventId = 0;
 
   constructor(enabled = true) {
     this.enabled = enabled;
@@ -50,6 +52,11 @@ export class AudioAlertManager {
     }
   }
 
+  /**
+   * Resets post-FC milestone guards when FC_START is undone.
+   * Deliberately keeps `fcReminderSpoken` true so visual reminder pulse can
+   * return without spamming TTS/beep repeatedly.
+   */
   resetPostFcGuards(): void {
     this.fcAnnounced = false;
     this.warn30Sent = false;
@@ -60,6 +67,8 @@ export class AudioAlertManager {
 
   resetSession(): void {
     this.resetPostFcGuards();
+    this.fcReminderSpoken = false;
+    this.lastAutoEventId = 0;
   }
 
   private playTone(freqHz: number, durationMs: number, volume = 0.16): void {
@@ -87,10 +96,13 @@ export class AudioAlertManager {
     }
   }
 
-  private playChime(kind: 'info' | 'warn' | 'drop' | 'anomaly'): void {
+  private playChime(kind: 'info' | 'warn' | 'drop' | 'anomaly' | 'auto'): void {
     if (kind === 'info') {
       this.playTone(660, 140, 0.14);
       setTimeout(() => this.playTone(880, 160, 0.14), 150);
+    } else if (kind === 'auto') {
+      this.playTone(587, 110, 0.12);
+      setTimeout(() => this.playTone(880, 130, 0.12), 120);
     } else if (kind === 'warn') {
       this.playTone(784, 120, 0.16);
     } else if (kind === 'drop') {
@@ -102,7 +114,10 @@ export class AudioAlertManager {
     }
   }
 
-  private speak(text: string, fallbackChime: 'info' | 'warn' | 'drop' | 'anomaly'): void {
+  private speak(
+    text: string,
+    fallbackChime: 'info' | 'warn' | 'drop' | 'anomaly' | 'auto',
+  ): void {
     if (!this.enabled) {
       return;
     }
@@ -115,11 +130,15 @@ export class AudioAlertManager {
     try {
       const synth = window.speechSynthesis;
       const voices = synth.getVoices?.() ?? [];
-      const idVoice = voices.find((v) =>
-        v.lang.toLowerCase().startsWith('id-id') || v.lang.toLowerCase() === 'id',
+      const idVoice = voices.find(
+        (v) =>
+          v.lang.toLowerCase().startsWith('id-id') ||
+          v.lang.toLowerCase() === 'id',
       );
-      const enVoice = voices.find((v) =>
-        v.lang.toLowerCase().startsWith('en-us') || v.lang.toLowerCase().startsWith('en'),
+      const enVoice = voices.find(
+        (v) =>
+          v.lang.toLowerCase().startsWith('en-us') ||
+          v.lang.toLowerCase().startsWith('en'),
       );
 
       const utterance = new SpeechSynthesisUtterance(text);
@@ -130,8 +149,7 @@ export class AudioAlertManager {
         this.playChime(fallbackChime);
       };
 
-      // Always play a subtle chime on drop/info so operator hears it in noisy roastery.
-      if (fallbackChime === 'drop' || fallbackChime === 'warn') {
+      if (fallbackChime === 'drop' || fallbackChime === 'warn' || fallbackChime === 'auto') {
         this.playChime(fallbackChime);
       }
 
@@ -153,12 +171,58 @@ export class AudioAlertManager {
     );
   }
 
+  notifyFcReminder(): void {
+    if (!this.enabled || this.fcReminderSpoken) {
+      return;
+    }
+    this.fcReminderSpoken = true;
+    this.speak('Sudah First Crack?', 'warn');
+  }
+
+  notifyAutoEvent(event: AutoEventNotice): void {
+    if (!this.enabled || event.id <= this.lastAutoEventId) {
+      return;
+    }
+    this.lastAutoEventId = event.id;
+
+    switch (event.type) {
+      case 'CHARGE':
+        this.speak('Auto charge terdeteksi.', 'auto');
+        break;
+      case 'DRY_END':
+        this.speak('Auto dry end tercatat.', 'auto');
+        break;
+      case 'FC_START':
+        this.fcAnnounced = true;
+        this.speak('Auto first crack tercatat.', 'auto');
+        break;
+      case 'DROP':
+        this.speak('Auto drop tercatat.', 'drop');
+        break;
+      case 'COOL_END':
+        this.speak('Pendinginan selesai. Sesi berakhir.', 'info');
+        break;
+    }
+  }
+
   /**
-   * Evaluates milestones & anomalies using reading timestamp (nowMs),
+   * Evaluates milestones, reminders, auto-events & anomalies using reading timestamp (nowMs),
    * never Date.now(), so 5x/10x mock speeds respect real cooldown windows.
    */
   checkSnapshot(snapshot: RoastSnapshot, nowMs: number): void {
-    if (!this.enabled || snapshot.state !== 'ROASTING') {
+    if (!this.enabled) {
+      return;
+    }
+
+    if (snapshot.lastAutoEvent) {
+      this.notifyAutoEvent(snapshot.lastAutoEvent);
+    }
+
+    if (snapshot.fcReminderTriggeredThisSample) {
+      this.notifyFcReminder();
+    }
+
+    if (snapshot.state !== 'ROASTING') {
       return;
     }
 
