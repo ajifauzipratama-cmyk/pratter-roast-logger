@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import {
+  calculateWeightLossPct,
+  createDefaultBatchMetadata,
+  generateNextBatchCode,
+} from '../src/core/batchMath.ts';
+import {
+  buildAllBatchesJson,
+  buildBatchCsv,
+  buildBatchFilename,
+  buildBatchJson,
+  escapeCsvCell,
+  formatMmSs,
+} from '../src/core/exportFormatters.ts';
+
+let passed = 0;
+function test(name, fn) {
+  fn();
+  passed += 1;
+  console.log(`PASS  ${name}`);
+}
+
+function makeSampleBatch(overrides = {}) {
+  const base = {
+    id: 'batch_test_1',
+    schemaVersion: 1,
+    appVersion: 'v0.4.0-stage4a',
+    createdAtIso: '2026-12-26T08:30:00.000Z',
+    updatedAtIso: '2026-12-26T08:45:00.000Z',
+    sourceMode: 'LIVE',
+    meta: {
+      ...createDefaultBatchMetadata('20261226-01', 'Pratter Basic (Autonics)'),
+      beanName: 'Ethiopia, "Heirloom"',
+      originProcess: 'Washed',
+      greenWeightG: 1000,
+      roastedWeightG: 855,
+      weightLossPct: 14.5,
+      roastLevel: 'Light-Medium',
+      rating: 4,
+      cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
+    },
+    summary: {
+      version: 'v0.4.0-stage4a',
+      exportedAtIso: '2026-12-26T08:45:00.000Z',
+      targetDtrPct: 18,
+      rorWindowSec: 30,
+      enableEt: false,
+      durationSec: 600,
+      events: [
+        { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 205.0, et: null, source: 'auto' },
+        { type: 'TP', label: 'TP', timeSec: 80, bt: 102.4, et: null, source: 'auto', auto: true },
+        { type: 'DRY_END', label: 'DE', timeSec: 270, bt: 150.1, et: null, source: 'manual' },
+        { type: 'FC_START', label: 'FC', timeSec: 480, bt: 195.2, et: null, source: 'manual' },
+        { type: 'DROP', label: 'DROP', timeSec: 600, bt: 209.0, et: null, source: 'manual' },
+      ],
+      phases: {
+        drySec: 270,
+        midSec: 210,
+        devSec: 120,
+        dryPct: 45,
+        midPct: 35,
+        devPct: 20,
+      },
+      notes: [
+        { id: 'n1', timeSec: 120, bt: 120.5, text: 'Burner +, "keep steady"' },
+      ],
+      samples15s: [],
+    },
+    points: [
+      { timeSec: 0, bt: 205.0, et: null, ror: null },
+      { timeSec: 80, bt: 102.4, et: null, ror: 2.1 },
+      { timeSec: 120, bt: 120.5, et: null, ror: 11.4 },
+      { timeSec: 600, bt: 209.0, et: null, ror: 6.2 },
+    ],
+  };
+  return { ...base, ...overrides };
+}
+
+test('calculateWeightLossPct handles normal, invalid, <=0, and roasted > green', () => {
+  assert.equal(calculateWeightLossPct(1000, 855), 14.5);
+  assert.equal(calculateWeightLossPct(500, 425), 15);
+  assert.equal(calculateWeightLossPct(1000, 1000), 0);
+  assert.equal(calculateWeightLossPct(0, 100), null);
+  assert.equal(calculateWeightLossPct(100, 0), null);
+  assert.equal(calculateWeightLossPct(-100, 80), null);
+  assert.equal(calculateWeightLossPct(800, 850), null);
+  assert.equal(calculateWeightLossPct(null, 850), null);
+  assert.equal(calculateWeightLossPct(1000, undefined), null);
+  assert.equal(calculateWeightLossPct(Number.NaN, 800), null);
+});
+
+test('generateNextBatchCode increments per date and resets on different date', () => {
+  const dec26 = new Date(2026, 11, 26); // local 2026-12-26
+  const dec27 = new Date(2026, 11, 27); // local 2026-12-27
+
+  assert.equal(generateNextBatchCode(dec26, []), '20261226-01');
+  assert.equal(
+    generateNextBatchCode(dec26, ['20261226-01', '20261226-02', '20261225-09']),
+    '20261226-03',
+  );
+  assert.equal(
+    generateNextBatchCode(dec26, ['20261226-01', '20261226-invalid']),
+    '20261226-02',
+  );
+  assert.equal(
+    generateNextBatchCode(dec27, ['20261226-01', '20261226-02']),
+    '20261227-01',
+  );
+});
+
+test('escapeCsvCell and buildBatchFilename handle special characters safely', () => {
+  assert.equal(escapeCsvCell('plain'), 'plain');
+  assert.equal(escapeCsvCell('a,b'), '"a,b"');
+  assert.equal(escapeCsvCell('say "hi"'), '"say ""hi"""');
+  assert.equal(escapeCsvCell('line1\nline2'), '"line1\nline2"');
+  assert.equal(escapeCsvCell(null), '');
+  assert.equal(formatMmSs(600), '10:00');
+  assert.equal(
+    buildBatchFilename(makeSampleBatch(), 'csv'),
+    'roast_20261226-01_ethiopia_heirloom.csv',
+  );
+});
+
+test('buildBatchCsv emits metadata headers, data rows, and RFC 4180 escaping', () => {
+  const batch = makeSampleBatch();
+  const csv = buildBatchCsv(batch);
+
+  assert.ok(csv.includes('Batch Code,20261226-01'));
+  assert.ok(csv.includes('Bean,"Ethiopia, ""Heirloom"""'));
+  assert.ok(csv.includes('Cupping Notes,"Floral, citrus\nClean finish ""sweet"""'));
+  assert.ok(csv.includes('Weight Loss (%),14.5'));
+  assert.ok(csv.includes('DTR (%),20'));
+  assert.ok(csv.includes('time_sec,time_mmss,bt_c,et_c,ror_c_min,event,note'));
+  assert.ok(csv.includes('0.0,00:00,205.0,,,CHARGE*,'));
+  assert.ok(csv.includes('80.0,01:20,102.4,,2.1,TP*,'));
+  assert.ok(csv.includes('120.0,02:00,120.5,,11.4,,"Burner +, ""keep steady"""'));
+  assert.ok(csv.includes('600.0,10:00,209.0,,6.2,DROP,'));
+});
+
+test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON', () => {
+  const b1 = makeSampleBatch();
+  const singleParsed = JSON.parse(buildBatchJson(b1));
+  assert.equal(singleParsed.schemaVersion, 1);
+  assert.equal(singleParsed.appVersion, 'v0.4.0-stage4a');
+  assert.equal(singleParsed.meta.weightLossPct, 14.5);
+  assert.equal(singleParsed.points.length, 4);
+
+  const backupParsed = JSON.parse(
+    buildAllBatchesJson([b1], '2026-12-26T09:00:00.000Z'),
+  );
+  assert.equal(backupParsed.exportType, 'full_backup');
+  assert.equal(backupParsed.schemaVersion, 1);
+  assert.equal(backupParsed.appVersion, 'v0.4.0-stage4a');
+  assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
+  assert.equal(backupParsed.batchCount, 1);
+  assert.equal(backupParsed.batches[0].id, b1.id);
+});
+
+console.log(`\nAll ${passed} Exporter & BatchMath verification tests passed.`);

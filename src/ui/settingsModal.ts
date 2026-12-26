@@ -451,6 +451,28 @@ export function createSettingsModal(
     wrapField('Turnaround (ms)', turnaroundInput),
   );
 
+  // === Section D: Tentang & Keamanan ===
+  const aboutBox = document.createElement('div');
+  aboutBox.className =
+    'space-y-1.5 rounded-md border border-zinc-800 bg-[#0d1117] p-3.5 text-xs text-zinc-400';
+
+  const aboutTitle = document.createElement('h3');
+  aboutTitle.className =
+    'text-xs font-semibold uppercase tracking-wider text-zinc-300';
+  aboutTitle.textContent = 'Tentang & Keamanan · v0.4.0-stage4a';
+
+  const safetyText = document.createElement('p');
+  safetyText.className = 'leading-relaxed text-zinc-300';
+  safetyText.textContent =
+    'Aplikasi ini bersifat READ-ONLY (hanya Function Code 0x03 & 0x04 untuk membaca suhu). Aplikasi bukan pengendali burner, airflow, maupun drum. Jangan pernah meninggalkan mesin sangrai menyala tanpa pengawasan operator.';
+
+  const licenseText = document.createElement('p');
+  licenseText.className = 'leading-relaxed text-zinc-400';
+  licenseText.textContent =
+    'Komponen open-source berlisensi MIT: Chart.js, Capacitor (@capacitor/core, @capacitor/android, @capacitor/filesystem, @capacitor/share), @leeskies/capacitor-usb-serial, dan @capacitor-community/keep-awake.';
+
+  aboutBox.append(aboutTitle, safetyText, licenseText);
+
   body.append(
     errorBanner,
     smartBox,
@@ -459,6 +481,7 @@ export function createSettingsModal(
     serialGrid,
     regBox,
     miscGrid,
+    aboutBox,
   );
 
   // Footer

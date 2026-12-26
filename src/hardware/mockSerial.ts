@@ -173,6 +173,23 @@ export class MockSerialClient {
     this.log('SYS', 'MOCK: Kembali ke suhu preheat (~205 °C).');
   }
 
+  /**
+   * Resumes the mock curve from a recovered draft timestamp & elapsedSec
+   * instead of resetting back to 00:00 preheat.
+   */
+  restoreAt(elapsedSec: number, lastTimestampMs: number): void {
+    this.roasting = true;
+    this.simRoastSec = Math.max(0, Math.round(elapsedSec)) + 1;
+    this.simClockMs = lastTimestampMs;
+    if (!this.pollingActive) {
+      this.startPolling();
+    }
+    this.log(
+      'SYS',
+      `MOCK: Sesi dipulihkan pada ${Math.round(elapsedSec)} detik.`,
+    );
+  }
+
   private setState(next: ConnectionState): void {
     this.state = next;
     this.callbacks.onStateChange?.(next, next === 'DISCONNECTED' ? null : 'mock-pratter');

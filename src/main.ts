@@ -7,6 +7,21 @@ import {
 } from '@leeskies/capacitor-usb-serial';
 import { AudioAlertManager } from './core/audioAlert.ts';
 import {
+  createDefaultBatchMetadata,
+  generateNextBatchCode,
+} from './core/batchMath.ts';
+import type { ActiveSessionDraft, BatchRecord } from './core/batchTypes.ts';
+import {
+  buildAllBatchesJson,
+  buildBatchCsv,
+  buildBatchFilename,
+  buildBatchJson,
+  exportFile,
+  formatMmSs,
+  renderBatchChartPngBase64,
+} from './core/exporter.ts';
+import {
+  MODBUS_PRESETS,
   getPresetConfig,
   loadConfig,
   saveConfig,
@@ -17,6 +32,18 @@ import {
   RoastEngine,
   type RoastEngineOptions,
 } from './core/roastEngine.ts';
+import {
+  clearDraft,
+  deleteBatch,
+  getAllBatches,
+  getBatch,
+  getStorageError,
+  isUsingMemoryFallback,
+  listBatchSummaries,
+  loadDraft,
+  saveBatch,
+  saveDraft,
+} from './core/storage.ts';
 import { MockSerialClient, type MockSpeed } from './hardware/mockSerial.ts';
 import {
   ModbusSerialClient,
@@ -24,15 +51,18 @@ import {
   type TemperatureReading,
 } from './hardware/serial.ts';
 import { createDiagnosticView } from './ui/diagnosticView.ts';
+import { createHistoryView } from './ui/historyView.ts';
 import {
   createLoggerView,
   type SourceMode,
   type ThemeMode,
 } from './ui/loggerView.ts';
+import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.3.1-stage3';
+const APP_VERSION = 'v0.4.0-stage4a';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
+const DRAFT_SAVE_INTERVAL_MS = 5000;
 
 const isAndroidNative =
   Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -90,17 +120,23 @@ function getErrorInfo(err: unknown): { code?: string; message: string } {
   return { message: String(err) };
 }
 
+function getPresetLabel(presetId: PresetId): string {
+  return MODBUS_PRESETS.find((p) => p.id === presetId)?.label ?? presetId;
+}
+
 const appRoot = document.querySelector<HTMLDivElement>('#app');
 if (!appRoot) {
   throw new Error('Root element #app tidak ditemukan.');
 }
 
-// Persistent containers: toggling HEX <-> Logger only flips CSS `hidden`
+// Persistent containers: toggling Logger / HEX / Riwayat only flips CSS `hidden`
 // so Chart.js state, polling, and diagnostic logs stay intact.
 const loggerContainer = document.createElement('div');
 const diagContainer = document.createElement('div');
+const historyContainer = document.createElement('div');
 diagContainer.className = 'hidden';
-appRoot.replaceChildren(loggerContainer, diagContainer);
+historyContainer.className = 'hidden';
+appRoot.replaceChildren(loggerContainer, diagContainer, historyContainer);
 
 let currentConfig: ModbusConfig = loadConfig();
 let currentTheme: ThemeMode = loadTheme();
@@ -114,17 +150,150 @@ let lastHandledAutoEventId = 0;
 let keepAwakeActive = false;
 let keepAwakeAuto = false;
 
+let activeScreen: 'logger' | 'diag' | 'history' = 'logger';
+let currentFinishedBatchId: string | null = null;
+let finalizingBatch = false;
+let draftWriteInFlight = false;
+let lastDraftSaveMs = 0;
+let memoryFallbackWarned = false;
+
 const audioAlert = new AudioAlertManager(currentConfig.audioAlertEnabled);
 const roastEngine = new RoastEngine(extractEngineOptions(currentConfig));
 
-function showScreen(screen: 'logger' | 'diag'): void {
-  if (screen === 'diag') {
-    loggerContainer.classList.add('hidden');
-    diagContainer.classList.remove('hidden');
-  } else {
-    diagContainer.classList.add('hidden');
-    loggerContainer.classList.remove('hidden');
+function notifyMemoryFallbackIfNeeded(): void {
+  if (!memoryFallbackWarned && isUsingMemoryFallback()) {
+    memoryFallbackWarned = true;
+    const reason = getStorageError();
+    loggerView.showToast(
+      `IndexedDB tidak tersedia — memakai memori sementara${reason ? ` (${reason})` : ''}.`,
+      'warn',
+    );
+  }
+}
+
+function resetBatchTracking(): void {
+  currentFinishedBatchId = null;
+  finalizingBatch = false;
+}
+
+function showExportToast(status: 'shared' | 'downloaded' | 'cancelled', filename: string): void {
+  if (status === 'cancelled') {
+    // Quiet cancel when user dismisses Android Share Sheet.
+    return;
+  }
+  const msg =
+    status === 'shared'
+      ? `File siap dibagikan: ${filename}`
+      : `File diunduh: ${filename}`;
+  loggerView.showToast(msg, 'info');
+  if (activeScreen === 'history') {
+    historyView.showMessage(msg, 'info');
+  }
+}
+
+async function refreshHistoryView(): Promise<void> {
+  try {
+    const items = await listBatchSummaries();
+    historyView.setBatches(items);
+    notifyMemoryFallbackIfNeeded();
+  } catch (err) {
+    const info = getErrorInfo(err);
+    historyView.showMessage(`Gagal memuat riwayat: ${info.message}`, 'error');
+  }
+}
+
+function showScreen(screen: 'logger' | 'diag' | 'history'): void {
+  activeScreen = screen;
+  loggerContainer.classList.toggle('hidden', screen !== 'logger');
+  diagContainer.classList.toggle('hidden', screen !== 'diag');
+  historyContainer.classList.toggle('hidden', screen !== 'history');
+
+  if (screen === 'logger') {
     requestAnimationFrame(() => loggerView.resizeChart());
+  } else if (screen === 'history') {
+    void refreshHistoryView();
+  }
+}
+
+async function persistDraft(force = false): Promise<void> {
+  const st = roastEngine.getSnapshot().state;
+  if (st !== 'ROASTING' && st !== 'COOLING') {
+    return;
+  }
+  if (draftWriteInFlight) {
+    return;
+  }
+  const nowMs = Date.now();
+  if (!force && nowMs - lastDraftSaveMs < DRAFT_SAVE_INTERVAL_MS) {
+    return;
+  }
+
+  draftWriteInFlight = true;
+  lastDraftSaveMs = nowMs;
+  try {
+    const draft: ActiveSessionDraft = {
+      key: 'active_session',
+      savedAtIso: new Date(nowMs).toISOString(),
+      sourceMode,
+      snapshot: roastEngine.exportSnapshot(),
+    };
+    await saveDraft(draft);
+    notifyMemoryFallbackIfNeeded();
+  } catch (err) {
+    const info = getErrorInfo(err);
+    diagView.appendSystemLog(`Gagal simpan draft sesi: ${info.message}`, 'ERR');
+  } finally {
+    draftWriteInFlight = false;
+  }
+}
+
+async function finalizeAndOpenReport(openModal = true): Promise<void> {
+  if (currentFinishedBatchId || finalizingBatch) {
+    return;
+  }
+  finalizingBatch = true;
+  try {
+    const existing = await listBatchSummaries();
+    const now = new Date();
+    const batchCode = generateNextBatchCode(
+      now,
+      existing.map((b) => b.meta.batchCode),
+    );
+    const iso = now.toISOString();
+    const id = `batch_${now.getTime()}_${Math.random().toString(36).slice(2, 8)}`;
+    const record: BatchRecord = {
+      id,
+      schemaVersion: 1,
+      appVersion: 'v0.4.0-stage4a',
+      createdAtIso: iso,
+      updatedAtIso: iso,
+      sourceMode,
+      meta: createDefaultBatchMetadata(batchCode, getPresetLabel(currentConfig.presetId)),
+      summary: roastEngine.getRoastSummary(),
+      points: roastEngine.getFullPoints(),
+    };
+
+    await saveBatch(record);
+    // Clear recovery draft ONLY AFTER batch record is persisted successfully.
+    await clearDraft();
+
+    currentFinishedBatchId = record.id;
+    notifyMemoryFallbackIfNeeded();
+    diagView.appendSystemLog(`Batch ${batchCode} tersimpan ke penyimpanan lokal.`, 'SYS');
+    loggerView.showToast(`Batch ${batchCode} tersimpan otomatis.`, 'info');
+
+    if (activeScreen === 'history') {
+      void refreshHistoryView();
+    }
+    if (openModal) {
+      reportModal.open(record, { fromHistory: false });
+    }
+  } catch (err) {
+    const info = getErrorInfo(err);
+    diagView.appendSystemLog(`Gagal menyimpan batch: ${info.message}`, 'ERR');
+    loggerView.showToast(`Gagal menyimpan batch: ${info.message}`, 'error');
+  } finally {
+    finalizingBatch = false;
   }
 }
 
@@ -210,24 +379,32 @@ function handleReadingFromSource(
   loggerView.setSnapshot(snapshot);
   audioAlert.checkSnapshot(snapshot, timestampMs);
 
+  let autoEventTriggered = false;
   // Deduplicate auto-event toasts by unique monotonic ID
   if (
     snapshot.lastAutoEvent &&
     snapshot.lastAutoEvent.id > lastHandledAutoEventId
   ) {
+    autoEventTriggered = true;
     lastHandledAutoEventId = snapshot.lastAutoEvent.id;
     const ev = snapshot.lastAutoEvent;
+    if (ev.type === 'CHARGE') {
+      resetBatchTracking();
+    }
     const btText = ev.bt !== null ? ` · ${ev.bt.toFixed(1)} °C` : '';
-    const tone =
-      ev.type === 'DROP'
-        ? 'warn'
-        : 'info';
+    const tone = ev.type === 'DROP' ? 'warn' : 'info';
     const message =
       ev.type === 'COOL_END' ? 'SESI SELESAI' : `${ev.label}${btText}`;
     loggerView.showToast(message, tone);
     diagView.appendSystemLog(message, 'SYS');
     syncKeepAwakePolicy();
     syncSourceStatus();
+  }
+
+  if (snapshot.state === 'FINISHED') {
+    void finalizeAndOpenReport(true);
+  } else if (snapshot.state === 'ROASTING' || snapshot.state === 'COOLING') {
+    void persistDraft(autoEventTriggered);
   }
 }
 
@@ -296,6 +473,106 @@ const settingsModal = createSettingsModal({
   },
 });
 
+const reportModal = createReportModal({
+  async onSaveMetadata(updated) {
+    await saveBatch(updated);
+    notifyMemoryFallbackIfNeeded();
+    if (activeScreen === 'history') {
+      await refreshHistoryView();
+    }
+  },
+  async onExportCsv(batch) {
+    const filename = buildBatchFilename(batch, 'csv');
+    const content = buildBatchCsv(batch);
+    const res = await exportFile({
+      filename,
+      content,
+      mimeType: 'text/csv;charset=utf-8',
+      title: `Ekspor CSV ${batch.meta.batchCode}`,
+    });
+    showExportToast(res.status, res.filename);
+  },
+  async onExportJson(batch) {
+    const filename = buildBatchFilename(batch, 'json');
+    const content = buildBatchJson(batch);
+    const res = await exportFile({
+      filename,
+      content,
+      mimeType: 'application/json;charset=utf-8',
+      title: `Ekspor JSON ${batch.meta.batchCode}`,
+    });
+    showExportToast(res.status, res.filename);
+  },
+  async onExportPng(batch) {
+    const filename = buildBatchFilename(batch, 'png');
+    const content = renderBatchChartPngBase64(batch);
+    const res = await exportFile({
+      filename,
+      content,
+      mimeType: 'image/png',
+      isBase64: true,
+      title: `Ekspor Grafik ${batch.meta.batchCode}`,
+    });
+    showExportToast(res.status, res.filename);
+  },
+  async onDeleteBatch(id) {
+    await deleteBatch(id);
+    if (currentFinishedBatchId === id) {
+      currentFinishedBatchId = null;
+    }
+    await refreshHistoryView();
+    loggerView.showToast('Batch berhasil dihapus dari perangkat.', 'warn');
+  },
+});
+
+const historyView = createHistoryView(historyContainer, {
+  onBackToLogger() {
+    showScreen('logger');
+  },
+  onSelectBatch(id) {
+    void (async () => {
+      try {
+        const record = await getBatch(id);
+        if (!record) {
+          historyView.showMessage('Data batch tidak ditemukan.', 'error');
+          return;
+        }
+        reportModal.open(record, { fromHistory: true });
+      } catch (err) {
+        const info = getErrorInfo(err);
+        historyView.showMessage(`Gagal membuka batch: ${info.message}`, 'error');
+      }
+    })();
+  },
+  onBackupAllJson() {
+    void (async () => {
+      try {
+        const batches = await getAllBatches();
+        if (batches.length === 0) {
+          historyView.showMessage('Belum ada batch untuk di-backup.', 'info');
+          return;
+        }
+        const now = new Date();
+        const yyyy = String(now.getFullYear());
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        const dd = String(now.getDate()).padStart(2, '0');
+        const filename = `roast_backup_${yyyy}${mm}${dd}.json`;
+        const content = buildAllBatchesJson(batches, now.toISOString());
+        const res = await exportFile({
+          filename,
+          content,
+          mimeType: 'application/json;charset=utf-8',
+          title: 'Backup Riwayat Batch',
+        });
+        showExportToast(res.status, res.filename);
+      } catch (err) {
+        const info = getErrorInfo(err);
+        historyView.showMessage(`Backup gagal: ${info.message}`, 'error');
+      }
+    })();
+  },
+});
+
 function switchSourceMode(): void {
   const snapshot = roastEngine.getSnapshot();
   if (snapshot.state === 'ROASTING' || snapshot.state === 'COOLING') {
@@ -345,6 +622,7 @@ const loggerView = createLoggerView(loggerContainer, {
       if (roastEngine.getSnapshot().state !== 'IDLE') {
         return;
       }
+      resetBatchTracking();
       mockSerial.simulateCharge();
       loggerView.showToast(
         'Simulasi tuang biji dimulai — menunggu AUTO CHARGE...',
@@ -362,6 +640,28 @@ const loggerView = createLoggerView(loggerContainer, {
     },
     onOpenDiagnostics() {
       showScreen('diag');
+    },
+    onOpenHistory() {
+      showScreen('history');
+    },
+    onOpenReport() {
+      if (!currentFinishedBatchId) {
+        loggerView.showToast('Belum ada laporan batch selesai untuk dibuka.', 'info');
+        return;
+      }
+      void (async () => {
+        try {
+          const record = await getBatch(currentFinishedBatchId as string);
+          if (!record) {
+            loggerView.showToast('Laporan batch tidak ditemukan.', 'warn');
+            return;
+          }
+          reportModal.open(record, { fromHistory: false });
+        } catch (err) {
+          const info = getErrorInfo(err);
+          loggerView.showToast(`Gagal membuka laporan: ${info.message}`, 'error');
+        }
+      })();
     },
     onReconnect() {
       void (async () => {
@@ -381,6 +681,7 @@ const loggerView = createLoggerView(loggerContainer, {
         case 'CHARGE': {
           audioAlert.resetSession();
           lastHandledAutoEventId = 0;
+          resetBatchTracking();
           if (sourceMode === 'MOCK') {
             if (!mockSerial.isSimulatingRoast()) {
               mockSerial.startRoast();
@@ -398,11 +699,13 @@ const loggerView = createLoggerView(loggerContainer, {
             return;
           }
           loggerView.showToast('CHARGE tercatat!', 'info');
+          void persistDraft(true);
           break;
         }
         case 'DRY_END':
           if (roastEngine.markDryEnd()) {
             loggerView.showToast('DRY END tercatat.', 'info');
+            void persistDraft(true);
           }
           break;
         case 'FC_START': {
@@ -412,6 +715,7 @@ const loggerView = createLoggerView(loggerContainer, {
               audioAlert.notifyFcStart(after.dtrTarget.targetDropTimeSec);
             }
             loggerView.showToast('FC START tercatat.', 'info');
+            void persistDraft(true);
           }
           break;
         }
@@ -424,17 +728,25 @@ const loggerView = createLoggerView(loggerContainer, {
                 : 'DROP tercatat! Sesi selesai.',
               'info',
             );
+            if (after.state === 'FINISHED') {
+              void finalizeAndOpenReport(true);
+            } else {
+              void persistDraft(true);
+            }
           }
           break;
         case 'COOL_END':
           if (roastEngine.finishCooling()) {
             loggerView.showToast('SESI SELESAI.', 'info');
+            void finalizeAndOpenReport(true);
           }
           break;
         case 'NEW_ROAST':
           audioAlert.resetSession();
           lastHandledAutoEventId = 0;
+          resetBatchTracking();
           roastEngine.resetForNewRoast();
+          void clearDraft().catch(() => undefined);
           if (sourceMode === 'MOCK') {
             mockSerial.resetToPreheat();
           }
@@ -453,14 +765,22 @@ const loggerView = createLoggerView(loggerContainer, {
       if (undone === 'FC_START') {
         // Keep fcReminderSpoken true to prevent voice spam if BT stays >= reminder temp.
         audioAlert.resetPostFcGuards();
+      } else if (undone === 'DROP') {
+        resetBatchTracking();
       } else if (undone === 'CHARGE') {
         audioAlert.resetSession();
         lastHandledAutoEventId = 0;
+        resetBatchTracking();
+        void clearDraft().catch(() => undefined);
         if (sourceMode === 'MOCK') {
           mockSerial.resetToPreheat();
         }
       }
-      loggerView.setSnapshot(roastEngine.getSnapshot());
+      const after = roastEngine.getSnapshot();
+      if (after.state === 'ROASTING' || after.state === 'COOLING') {
+        void persistDraft(true);
+      }
+      loggerView.setSnapshot(after);
       loggerView.showToast(`Undo event: ${undone}`, 'warn');
       syncKeepAwakePolicy();
       syncSourceStatus();
@@ -470,12 +790,15 @@ const loggerView = createLoggerView(loggerContainer, {
       if (added) {
         loggerView.setSnapshot(roastEngine.getSnapshot());
         loggerView.showToast(`Catatan ditambahkan: ${added.text}`, 'info');
+        void persistDraft(true);
       }
     },
     onStopConfirm() {
       audioAlert.resetSession();
       lastHandledAutoEventId = 0;
+      resetBatchTracking();
       roastEngine.stopRoast();
+      void clearDraft().catch(() => undefined);
       if (sourceMode === 'MOCK') {
         mockSerial.resetToPreheat();
       }
@@ -532,6 +855,151 @@ const diagView = createDiagnosticView(diagContainer, {
     },
   },
 });
+
+function showRecoveryDialog(draft: ActiveSessionDraft): void {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'industrial-dialog';
+  dialog.style.width = 'min(92vw, 28rem)';
+  dialog.style.backgroundColor = '#14171d';
+  dialog.style.color = '#f4f4f5';
+
+  const body = document.createElement('div');
+  body.className = 'space-y-4 p-5';
+
+  const heading = document.createElement('h2');
+  heading.className = 'text-base font-bold text-amber-300';
+  heading.textContent = 'Sesi Sebelumnya Ditemukan';
+
+  const desc = document.createElement('p');
+  desc.className = 'text-sm text-zinc-300';
+  desc.textContent =
+    'Aplikasi mendeteksi sesi sangrai yang belum selesai tersimpan sebagai draft pemulihan.';
+
+  const details = document.createElement('div');
+  details.className =
+    'font-mono-tech space-y-1 rounded-md border border-zinc-700 bg-[#0d1117] p-3 text-xs text-zinc-200';
+  const lastBtText =
+    draft.snapshot.lastBt !== null
+      ? `${draft.snapshot.lastBt.toFixed(1)} °C`
+      : '--';
+  const savedTime = new Date(draft.savedAtIso).toLocaleString('id-ID', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+  for (const line of [
+    `Status   : ${draft.snapshot.state}`,
+    `Mode     : ${draft.sourceMode}`,
+    `Durasi   : ${formatMmSs(draft.snapshot.elapsedSec)}`,
+    `BT Akhir : ${lastBtText}`,
+    `Disimpan : ${savedTime}`,
+  ]) {
+    const row = document.createElement('div');
+    row.textContent = line;
+    details.append(row);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'flex justify-end gap-2';
+
+  const discardBtn = document.createElement('button');
+  discardBtn.type = 'button';
+  discardBtn.className =
+    'cursor-pointer rounded-md border border-zinc-600 bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-zinc-200 hover:border-red-500/60 hover:text-red-200';
+  discardBtn.textContent = 'Buang Draft';
+
+  const resumeBtn = document.createElement('button');
+  resumeBtn.type = 'button';
+  resumeBtn.className =
+    'cursor-pointer rounded-md bg-amber-500 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-400';
+  resumeBtn.textContent = 'Lanjutkan Sesi';
+
+  discardBtn.addEventListener('click', () => {
+    dialog.close();
+    dialog.remove();
+    void clearDraft()
+      .catch(() => undefined)
+      .finally(() => {
+        if (!isAndroidNative && sourceMode === 'MOCK') {
+          mockSerial.startPolling();
+        }
+        loggerView.showToast('Draft sesi lama dihapus.', 'warn');
+      });
+  });
+
+  resumeBtn.addEventListener('click', () => {
+    audioAlert.unlock();
+    dialog.close();
+    dialog.remove();
+
+    const restored = roastEngine.restoreSnapshot(draft.snapshot);
+    audioAlert.syncGuardsFromRestoredSnapshot(
+      restored,
+      draft.snapshot.autoEventSeq,
+    );
+    lastHandledAutoEventId = draft.snapshot.autoEventSeq;
+    resetBatchTracking();
+    sourceMode = draft.sourceMode;
+
+    loggerView.setEnableEt(draft.snapshot.options.enableEt);
+    loggerView.setTargetDtrPct(draft.snapshot.options.targetDtrPct);
+    loggerView.setSnapshot(restored);
+
+    if (draft.sourceMode === 'MOCK') {
+      mockSerial.restoreAt(
+        restored.elapsedSec,
+        draft.snapshot.lastTimestampMs ?? Date.now(),
+      );
+    } else {
+      mockSerial.stopPolling();
+    }
+
+    syncKeepAwakePolicy();
+    syncSourceStatus();
+    loggerView.showToast(
+      draft.sourceMode === 'LIVE'
+        ? 'Sesi LIVE dipulihkan. Tekan "Hubungkan USB" untuk melanjutkan pembacaan.'
+        : 'Sesi MOCK berhasil dipulihkan.',
+      'info',
+    );
+    diagView.appendSystemLog(
+      `Draft dipulihkan: state=${restored.state}, mode=${draft.sourceMode}, elapsed=${formatMmSs(restored.elapsedSec)}`,
+      'SYS',
+    );
+  });
+
+  // Require an explicit button choice (ignore Escape dismiss).
+  dialog.addEventListener('cancel', (ev) => ev.preventDefault());
+
+  actions.append(discardBtn, resumeBtn);
+  body.append(heading, desc, details, actions);
+  dialog.append(body);
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+async function checkCrashRecovery(): Promise<void> {
+  try {
+    const draft = await loadDraft();
+    if (
+      draft &&
+      (draft.snapshot.state === 'ROASTING' ||
+        draft.snapshot.state === 'COOLING')
+    ) {
+      showRecoveryDialog(draft);
+      return;
+    }
+  } catch (err) {
+    const info = getErrorInfo(err);
+    diagView.appendSystemLog(
+      `Gagal memeriksa draft pemulihan: ${info.message}`,
+      'ERR',
+    );
+  }
+  notifyMemoryFallbackIfNeeded();
+  if (!isAndroidNative && sourceMode === 'MOCK') {
+    mockSerial.startPolling();
+  }
+}
 
 async function scanUsbDevices(): Promise<void> {
   diagView.setScanBusy(true);
@@ -628,10 +1096,8 @@ async function connectDevice(device: SerialDeviceInfo): Promise<void> {
 
 // Initial bootstrap
 loggerView.setSnapshot(roastEngine.getSnapshot());
-if (!isAndroidNative) {
-  mockSerial.startPolling();
-}
 syncSourceStatus();
+void checkCrashRecovery();
 
 diagView.appendSystemLog(
   `Inisialisasi ${APP_VERSION} selesai | platform=${Capacitor.getPlatform()} | mode=${sourceMode} | ${currentConfig.enableEt ? 'BT+ET' : 'Single-Sensor BT'}`,

@@ -133,6 +133,36 @@ export interface RoastSummary {
   samples15s: RoastPoint[];
 }
 
+export interface RoastEngineSnapshot {
+  schemaVersion: 1;
+  state: RoastState;
+  startTimestampMs: number | null;
+  dropTimestampMs: number | null;
+  lastTimestampMs: number | null;
+  elapsedSec: number;
+  coolingRemainingSec: number | null;
+  lastBt: number | null;
+  lastEt: number | null;
+  lastRor: number | null;
+  points: RoastPoint[];
+  rawRorHistory: Array<{ timeSec: number; value: number }>;
+  events: RoastEvent[];
+  notes: RoastNote[];
+  noteSeq: number;
+  autoEventSeq: number;
+  suppressedAutoEvents: RoastEventType[];
+  fcReminderActive: boolean;
+  tpConfirmed: boolean;
+  tpMinBt: number | null;
+  tpMinEt: number | null;
+  tpMinTimeSec: number;
+  tpHasDroppedEnough: boolean;
+  tpRiseCount: number;
+  postFcPeakRor: number | null;
+  postFcHasDeclined: boolean;
+  options: RoastEngineOptions;
+}
+
 interface IdleSample {
   timestampMs: number;
   bt: number;
@@ -1175,6 +1205,104 @@ export class RoastEngine {
     };
   }
 
+  getFullPoints(): RoastPoint[] {
+    return this.points.map((p) => ({ ...p }));
+  }
+
+  exportSnapshot(): RoastEngineSnapshot {
+    return {
+      schemaVersion: 1,
+      state: this.state,
+      startTimestampMs: this.chargeTimestampMs,
+      dropTimestampMs: this.dropTimestampMs,
+      lastTimestampMs: this.lastTimestampMs,
+      elapsedSec: round1(this.elapsedSec),
+      coolingRemainingSec: this.getCoolingRemainingSec(),
+      lastBt: this.lastBt,
+      lastEt: this.lastEt,
+      lastRor: this.lastRor,
+      points: this.points.map((p) => ({ ...p })),
+      rawRorHistory: this.rawRorHistory.map((h) => ({ ...h })),
+      events: this.events.map((e) => ({ ...e })),
+      notes: this.notes.map((n) => ({ ...n })),
+      noteSeq: this.noteSeq,
+      autoEventSeq: this.autoEventSeq,
+      suppressedAutoEvents: Array.from(this.suppressedAutoEvents),
+      fcReminderActive: this.fcReminderActive,
+      tpConfirmed: this.tpConfirmed,
+      tpMinBt: Number.isFinite(this.tpMinBt) ? this.tpMinBt : null,
+      tpMinEt: this.tpMinEt,
+      tpMinTimeSec: this.tpMinTimeSec,
+      tpHasDroppedEnough: this.tpHasDroppedEnough,
+      tpRiseCount: this.tpRiseCount,
+      postFcPeakRor: this.postFcPeakRor,
+      postFcHasDeclined: this.postFcHasDeclined,
+      options: { ...this.options },
+    };
+  }
+
+  restoreSnapshot(snap: RoastEngineSnapshot): RoastSnapshot {
+    this.options = {
+      ...this.options,
+      ...snap.options,
+    };
+    this.state = snap.state;
+    this.chargeTimestampMs = snap.startTimestampMs;
+    this.dropTimestampMs = snap.dropTimestampMs;
+    this.lastTimestampMs = snap.lastTimestampMs;
+    this.elapsedSec = snap.elapsedSec;
+    this.lastBt = snap.lastBt;
+    this.lastEt = snap.lastEt;
+    this.lastRor = snap.lastRor;
+    this.idleBuffer = [];
+    this.points = Array.isArray(snap.points)
+      ? snap.points.map((p) => ({ ...p }))
+      : [];
+    this.rawRorHistory = Array.isArray(snap.rawRorHistory)
+      ? snap.rawRorHistory.map((h) => ({ ...h }))
+      : [];
+    this.events = Array.isArray(snap.events)
+      ? snap.events.map((e) => ({ ...e }))
+      : [];
+    this.notes = Array.isArray(snap.notes)
+      ? snap.notes.map((n) => ({ ...n }))
+      : [];
+    this.noteSeq = Math.max(1, snap.noteSeq || this.notes.length + 1);
+    this.autoEventSeq = Math.max(1, snap.autoEventSeq || 1);
+    this.suppressedAutoEvents = new Set(snap.suppressedAutoEvents ?? []);
+    this.fcReminderActive = Boolean(snap.fcReminderActive);
+    this.tpConfirmed = Boolean(snap.tpConfirmed);
+    this.tpMinBt =
+      snap.tpMinBt !== null && Number.isFinite(snap.tpMinBt)
+        ? snap.tpMinBt
+        : Number.POSITIVE_INFINITY;
+    this.tpMinEt = snap.tpMinEt ?? null;
+    this.tpMinTimeSec = snap.tpMinTimeSec ?? 0;
+    this.tpHasDroppedEnough = Boolean(snap.tpHasDroppedEnough);
+    this.tpRiseCount = snap.tpRiseCount ?? 0;
+    this.postFcPeakRor = snap.postFcPeakRor ?? null;
+    this.postFcHasDeclined = Boolean(snap.postFcHasDeclined);
+    this.flickStartTimeSec = null;
+    this.flickStartRor = null;
+    this.prevPostFcRor = this.lastRor;
+
+    // Ensure dropTimestampMs matches coolingRemainingSec consistency when restoring COOLING.
+    if (
+      this.state === 'COOLING' &&
+      this.dropTimestampMs === null &&
+      this.lastTimestampMs !== null &&
+      snap.coolingRemainingSec !== null
+    ) {
+      const elapsedCoolingSec = Math.max(
+        0,
+        this.options.autoEndDelaySec - snap.coolingRemainingSec,
+      );
+      this.dropTimestampMs = this.lastTimestampMs - elapsedCoolingSec * 1000;
+    }
+
+    return this.getSnapshot();
+  }
+
   getSnapshot(): RoastSnapshot {
     return this.buildSnapshot({
       autoDroppedThisSample: false,
@@ -1204,7 +1332,7 @@ export class RoastEngine {
     }
 
     return {
-      version: 'v0.3.1-stage3',
+      version: 'v0.4.0-stage4a',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,

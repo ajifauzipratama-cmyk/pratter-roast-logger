@@ -71,6 +71,40 @@ export class AudioAlertManager {
     this.lastAutoEventId = 0;
   }
 
+  /**
+   * Synchronizes milestone guards after restoring a crashed draft so
+   * already-passed alerts/reminders do not replay immediately.
+   */
+  syncGuardsFromRestoredSnapshot(
+    snapshot: RoastSnapshot,
+    restoredAutoEventSeq = 0,
+  ): void {
+    this.lastAutoEventId = Math.max(this.lastAutoEventId, restoredAutoEventSeq);
+    const hasFc = snapshot.events.some((e) => e.type === 'FC_START');
+    if (hasFc) {
+      this.fcAnnounced = true;
+      this.fcReminderSpoken = true;
+    } else if (snapshot.fcReminderActive) {
+      this.fcReminderSpoken = true;
+    }
+
+    if (snapshot.dtrTarget) {
+      if (snapshot.dtrTarget.remainingSec <= 30) {
+        this.warn30Sent = true;
+      }
+      if (snapshot.dtrTarget.remainingSec <= 15) {
+        this.warn15Sent = true;
+      }
+      if (snapshot.dtrTarget.remainingSec <= 0) {
+        this.dropTargetSent = true;
+      }
+    }
+
+    if (snapshot.anomaly && snapshot.lastTimestampMs !== null) {
+      this.lastAnomalyAlertMs = snapshot.lastTimestampMs;
+    }
+  }
+
   private playTone(freqHz: number, durationMs: number, volume = 0.16): void {
     try {
       this.unlock();

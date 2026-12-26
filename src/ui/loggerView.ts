@@ -31,6 +31,8 @@ export interface LoggerViewHandlers {
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onOpenDiagnostics: () => void;
+  onOpenHistory: () => void;
+  onOpenReport: () => void;
   onReconnect: () => void;
   onPrimaryAction: () => void;
   onUndo: () => void;
@@ -323,6 +325,21 @@ export function createLoggerView(
     'theme-elevated cursor-pointer rounded border px-2.5 py-1 text-xs font-semibold transition hover:border-amber-500/60';
   themeBtn.addEventListener('click', () => handlers.onToggleTheme());
 
+  const viewReportBtn = document.createElement('button');
+  viewReportBtn.type = 'button';
+  viewReportBtn.className =
+    'hidden cursor-pointer rounded border border-emerald-500/60 bg-emerald-500/15 px-2.5 py-1 text-xs font-bold text-emerald-400 transition hover:bg-emerald-500/25';
+  viewReportBtn.textContent = 'Lihat Laporan';
+  viewReportBtn.addEventListener('click', () => handlers.onOpenReport());
+
+  const historyBtn = document.createElement('button');
+  historyBtn.type = 'button';
+  historyBtn.className =
+    'theme-elevated cursor-pointer rounded border px-2.5 py-1 text-xs font-semibold transition hover:border-amber-500/60';
+  historyBtn.textContent = 'Riwayat';
+  historyBtn.title = 'Buka Riwayat Batch Lokal';
+  historyBtn.addEventListener('click', () => handlers.onOpenHistory());
+
   const settingsBtn = document.createElement('button');
   settingsBtn.type = 'button';
   settingsBtn.className =
@@ -343,7 +360,7 @@ export function createLoggerView(
     'font-mono-tech ml-2 text-2xl font-bold leading-none tracking-tight sm:text-3xl';
   timerEl.textContent = '00:00';
 
-  headRight.append(themeBtn, settingsBtn, hexBtn, timerEl);
+  headRight.append(viewReportBtn, historyBtn, themeBtn, settingsBtn, hexBtn, timerEl);
   header.append(headLeft, headMetrics, headRight);
 
   // ==================== ERROR BANNER (NON-DESTRUCTIVE) ====================
@@ -719,6 +736,7 @@ export function createLoggerView(
           backgroundColor: '#38BDF8',
           borderWidth: 2.5,
           pointRadius: 0,
+          pointHitRadius: 14,
           pointHoverRadius: 4,
           tension: 0.2,
           parsing: false,
@@ -731,7 +749,8 @@ export function createLoggerView(
           backgroundColor: '#F59E0B',
           borderWidth: 2,
           pointRadius: 0,
-          pointHoverRadius: 3,
+          pointHitRadius: 14,
+          pointHoverRadius: 4,
           tension: 0.25,
           parsing: false,
         },
@@ -743,7 +762,8 @@ export function createLoggerView(
           backgroundColor: '#F87171',
           borderWidth: 1.8,
           pointRadius: 0,
-          pointHoverRadius: 3,
+          pointHitRadius: 14,
+          pointHoverRadius: 4,
           tension: 0.2,
           hidden: !enableEt,
           parsing: false,
@@ -756,6 +776,8 @@ export function createLoggerView(
           borderDash: [6, 5],
           borderWidth: 1.6,
           pointRadius: 0,
+          pointHitRadius: 0,
+          pointHoverRadius: 0,
           tension: 0,
           parsing: false,
         },
@@ -767,8 +789,7 @@ export function createLoggerView(
       animation: false,
       interaction: {
         mode: 'nearest',
-        axis: 'x',
-        intersect: false,
+        intersect: true,
       },
       plugins: {
         legend: {
@@ -792,6 +813,7 @@ export function createLoggerView(
         },
         tooltip: {
           enabled: true,
+          filter: (item) => item.datasetIndex !== 3,
           titleFont: {
             family: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
           },
@@ -1095,6 +1117,9 @@ export function createLoggerView(
       coolingPill.classList.add('hidden');
     }
 
+    // Show "Lihat Laporan" button when session finished
+    viewReportBtn.classList.toggle('hidden', snapshot.state !== 'FINISHED');
+
     // Footer buttons state
     undoBtn.disabled = !snapshot.canUndo;
     stopBtn.disabled = snapshot.state === 'IDLE';
@@ -1192,6 +1217,27 @@ export function createLoggerView(
 
     chart.update('none');
   }
+
+  // Tooltip auto-dismiss after ~2s or tapping outside canvas
+  let tooltipHideTimer: ReturnType<typeof setTimeout> | null = null;
+  function clearChartTooltip(): void {
+    if (tooltipHideTimer) {
+      clearTimeout(tooltipHideTimer);
+      tooltipHideTimer = null;
+    }
+    chart.setActiveElements([]);
+    chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+    chart.update('none');
+  }
+  canvas.addEventListener('pointerdown', () => {
+    if (tooltipHideTimer) clearTimeout(tooltipHideTimer);
+    tooltipHideTimer = setTimeout(clearChartTooltip, 2000);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (e.target !== canvas && chart.getActiveElements().length > 0) {
+      clearChartTooltip();
+    }
+  });
 
   // Apply initial theme & ET visibility
   setTheme(currentTheme);

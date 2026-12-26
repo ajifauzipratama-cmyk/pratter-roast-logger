@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.3.1-stage3');
+  assert.equal(parsed.version, 'v0.4.0-stage4a');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);
@@ -453,6 +453,100 @@ test('COOLING transitions to FINISHED after delay with locked DROP/DTR; safe und
   engine.stopRoast();
   assert.equal(engine.undoLastEvent(), null);
   assert.equal(engine.getSnapshot().state, 'IDLE');
+});
+
+// 14. v0.4.0 exportSnapshot / restoreSnapshot for ROASTING state
+test('exportSnapshot/restoreSnapshot restores ROASTING state, notes, suppressedAutoEvents, and autoEventSeq', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDryEndEnabled: true,
+    autoDryEndTempC: 150,
+    autoFcReminderEnabled: true,
+    autoFcReminderTempC: 193,
+    autoDropEnabled: false,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  for (let s = 1; s <= 12; s += 1) {
+    engine.pushReading({
+      bt: 102 + (s > 6 ? (s - 6) * 0.6 : -s * 10),
+      et: null,
+      timestampMs: t0 + s * 1000,
+    });
+  }
+  engine.addNote('Burner +');
+  engine.pushReading({ bt: 149, et: null, timestampMs: t0 + 20_000 });
+  engine.pushReading({ bt: 151, et: null, timestampMs: t0 + 21_000 }); // auto DE
+  assert.equal(engine.undoLastEvent(), 'DRY_END'); // suppresses auto DE
+  engine.pushReading({ bt: 192.5, et: null, timestampMs: t0 + 30_000 });
+  engine.pushReading({ bt: 193.5, et: null, timestampMs: t0 + 31_000 }); // FC reminder
+
+  const exported = JSON.parse(JSON.stringify(engine.exportSnapshot()));
+  assert.equal(exported.state, 'ROASTING');
+  assert.ok(exported.suppressedAutoEvents.includes('DRY_END'));
+  assert.equal(exported.fcReminderActive, true);
+  assert.ok(exported.autoEventSeq >= 1);
+
+  const restoredEngine = new RoastEngine();
+  const restoredSnap = restoredEngine.restoreSnapshot(exported);
+  assert.equal(restoredSnap.state, 'ROASTING');
+  assert.equal(restoredSnap.points.length, exported.points.length);
+  assert.equal(restoredSnap.events.length, exported.events.length);
+  assert.equal(restoredSnap.notes.length, 1);
+  assert.equal(restoredSnap.notes[0].text, 'Burner +');
+  assert.equal(restoredSnap.fcReminderActive, true);
+
+  // Subsequent rising reading above 150°C must NOT re-trigger undone DRY_END
+  const after = restoredEngine.pushReading({
+    bt: 194.0,
+    et: null,
+    timestampMs: t0 + 32_000,
+  });
+  assert.equal(after.events.find((e) => e.type === 'DRY_END'), undefined);
+});
+
+// 15. v0.4.0 exportSnapshot / restoreSnapshot for COOLING state
+test('exportSnapshot/restoreSnapshot restores COOLING state with coolingRemainingSec and finishes cleanly', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: false,
+    autoEndDelaySec: 15,
+    targetDtrPct: 20,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  engine.pushReading({ bt: 195, et: null, timestampMs: t0 + 480_000 });
+  engine.markFcStart();
+  engine.pushReading({ bt: 209, et: null, timestampMs: t0 + 600_000 });
+  engine.markDrop();
+  engine.pushReading({ bt: 185, et: null, timestampMs: t0 + 608_000 }); // 7s remaining
+
+  const exported = JSON.parse(JSON.stringify(engine.exportSnapshot()));
+  assert.equal(exported.state, 'COOLING');
+  assert.equal(exported.coolingRemainingSec, 7);
+  assert.equal(exported.elapsedSec, 600);
+
+  const restoredEngine = new RoastEngine();
+  const restoredSnap = restoredEngine.restoreSnapshot(exported);
+  assert.equal(restoredSnap.state, 'COOLING');
+  assert.equal(restoredSnap.coolingRemainingSec, 7);
+  assert.equal(restoredSnap.elapsedSec, 600);
+  assert.equal(restoredSnap.phases.devPct, 20);
+  assert.equal(restoredEngine.getFullPoints().length, exported.points.length);
+
+  // Advance past remaining 7 seconds -> transitions to FINISHED with autoEventSeq > previous
+  const finished = restoredEngine.pushReading({
+    bt: 155,
+    et: null,
+    timestampMs: t0 + 615_000,
+  });
+  assert.equal(finished.state, 'FINISHED');
+  assert.ok(finished.lastAutoEvent && finished.lastAutoEvent.type === 'COOL_END');
+  assert.ok(finished.lastAutoEvent.id >= exported.autoEventSeq);
 });
 
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);
