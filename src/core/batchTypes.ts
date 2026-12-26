@@ -37,7 +37,7 @@ export interface BatchMetadata {
 export interface BatchRecord {
   id: string;
   schemaVersion: 1;
-  appVersion: 'v0.4.0-stage4a';
+  appVersion: string;
   createdAtIso: string;
   updatedAtIso: string;
   sourceMode: 'LIVE' | 'MOCK';

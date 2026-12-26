@@ -6,22 +6,45 @@ import {
   LinearScale,
   PointElement,
 } from 'chart.js';
-import { calculateWeightLossPct } from '../core/batchMath.ts';
+import {
+  calculatePhaseAvgRor,
+  calculateWeightLossPct,
+} from '../core/batchMath.ts';
 import {
   ROAST_LEVEL_OPTIONS,
   type BatchMetadata,
   type BatchRecord,
   type RoastLevel,
 } from '../core/batchTypes.ts';
+import type { PngReportTheme } from '../core/exporter.ts';
 import { formatMmSs } from '../core/exportFormatters.ts';
 
 Chart.register(LineController, LineElement, PointElement, LinearScale, Legend);
+
+const PNG_THEME_STORAGE_KEY = 'pratter-roast-logger.png-theme.v1';
+
+function loadPngTheme(): PngReportTheme {
+  try {
+    const saved = window.localStorage.getItem(PNG_THEME_STORAGE_KEY);
+    return saved === 'dark' ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+function savePngTheme(theme: PngReportTheme): void {
+  try {
+    window.localStorage.setItem(PNG_THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage errors safely.
+  }
+}
 
 export interface ReportModalHandlers {
   onSaveMetadata: (batch: BatchRecord) => Promise<void>;
   onExportCsv: (batch: BatchRecord) => Promise<void>;
   onExportJson: (batch: BatchRecord) => Promise<void>;
-  onExportPng: (batch: BatchRecord) => Promise<void>;
+  onExportPng: (batch: BatchRecord, theme: PngReportTheme) => Promise<void>;
   onDeleteBatch: (id: string) => Promise<void>;
 }
 
@@ -88,6 +111,7 @@ export function createReportModal(
   let openedFromHistory = false;
   let previewChart: Chart | null = null;
   let selectedRating: number | null = null;
+  let selectedPngTheme: PngReportTheme = loadPngTheme();
 
   function destroyPreviewChart(): void {
     if (previewChart) {
@@ -148,6 +172,17 @@ export function createReportModal(
     metricsGrid.append(box);
   }
 
+  const avgRorRow = document.createElement('div');
+  avgRorRow.className =
+    'font-mono-tech flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-[#0d1117] px-3 py-1.5 text-[11px]';
+  const avgRorTitle = document.createElement('span');
+  avgRorTitle.className = 'font-semibold uppercase tracking-wider text-zinc-400';
+  avgRorTitle.textContent = 'Avg RoR (°C/m)';
+  const avgRorValues = document.createElement('span');
+  avgRorValues.className = 'text-amber-300 font-semibold';
+  avgRorValues.textContent = 'DRY -- · MID -- · DEV --';
+  avgRorRow.append(avgRorTitle, avgRorValues);
+
   const chartWrap = document.createElement('div');
   chartWrap.className =
     'relative h-52 w-full rounded-md border border-zinc-800 bg-[#0b0d10] p-2';
@@ -165,7 +200,7 @@ export function createReportModal(
   eventsList.className = 'font-mono-tech max-h-36 space-y-1 overflow-y-auto text-xs';
   eventsBox.append(eventsTitle, eventsList);
 
-  leftCol.append(metricsGrid, chartWrap, eventsBox);
+  leftCol.append(metricsGrid, avgRorRow, chartWrap, eventsBox);
 
   // Right Column: Metadata form + live weight loss
   const form = document.createElement('form');
@@ -344,13 +379,49 @@ export function createReportModal(
     'cursor-pointer rounded-md border border-zinc-600 bg-[#1a2029] px-3 py-2 text-xs font-bold text-zinc-100 hover:border-emerald-500/60 hover:text-emerald-300';
   pngBtn.textContent = 'Ekspor PNG';
 
+  const pngThemeGroup = document.createElement('div');
+  pngThemeGroup.className =
+    'inline-flex items-center overflow-hidden rounded-md border border-zinc-700 bg-[#0d1117] text-[11px] font-semibold';
+  const pngThemePrefix = document.createElement('span');
+  pngThemePrefix.className = 'px-2 py-1.5 text-zinc-400';
+  pngThemePrefix.textContent = 'PNG:';
+
+  const pngLightBtn = document.createElement('button');
+  pngLightBtn.type = 'button';
+  pngLightBtn.textContent = 'Terang';
+  const pngDarkBtn = document.createElement('button');
+  pngDarkBtn.type = 'button';
+  pngDarkBtn.textContent = 'Gelap';
+
+  function syncPngThemeButtons(): void {
+    const isLight = selectedPngTheme === 'light';
+    pngLightBtn.className = isLight
+      ? 'cursor-pointer bg-zinc-100 px-2.5 py-1.5 font-bold text-zinc-950'
+      : 'cursor-pointer px-2.5 py-1.5 text-zinc-400 hover:text-zinc-200';
+    pngDarkBtn.className = !isLight
+      ? 'cursor-pointer bg-amber-500 px-2.5 py-1.5 font-bold text-zinc-950'
+      : 'cursor-pointer px-2.5 py-1.5 text-zinc-400 hover:text-zinc-200';
+  }
+  pngLightBtn.addEventListener('click', () => {
+    selectedPngTheme = 'light';
+    savePngTheme('light');
+    syncPngThemeButtons();
+  });
+  pngDarkBtn.addEventListener('click', () => {
+    selectedPngTheme = 'dark';
+    savePngTheme('dark');
+    syncPngThemeButtons();
+  });
+  syncPngThemeButtons();
+  pngThemeGroup.append(pngThemePrefix, pngLightBtn, pngDarkBtn);
+
   const deleteBtn = document.createElement('button');
   deleteBtn.type = 'button';
   deleteBtn.className =
     'hidden cursor-pointer rounded-md border border-red-500/60 bg-red-950/60 px-3 py-2 text-xs font-bold text-red-200 hover:bg-red-900/70';
   deleteBtn.textContent = 'Hapus Batch';
 
-  exportGroup.append(csvBtn, jsonBtn, pngBtn, deleteBtn);
+  exportGroup.append(csvBtn, jsonBtn, pngBtn, pngThemeGroup, deleteBtn);
 
   const actionGroup = document.createElement('div');
   actionGroup.className = 'flex items-center gap-2';
@@ -484,7 +555,9 @@ export function createReportModal(
 
   wireExportButton(csvBtn, handlers.onExportCsv);
   wireExportButton(jsonBtn, handlers.onExportJson);
-  wireExportButton(pngBtn, handlers.onExportPng);
+  wireExportButton(pngBtn, (batch) =>
+    handlers.onExportPng(batch, selectedPngTheme),
+  );
 
   deleteBtn.addEventListener('click', () => {
     if (!activeBatch || !openedFromHistory) return;
@@ -636,6 +709,9 @@ export function createReportModal(
           ? `${batch.summary.phases.midPct.toFixed(0)}%`
           : '--'
       }`;
+
+      const avgRor = calculatePhaseAvgRor(batch.summary);
+      avgRorValues.textContent = `DRY ${avgRor.dry !== null ? avgRor.dry.toFixed(1) : '--'} · MID ${avgRor.mid !== null ? avgRor.mid.toFixed(1) : '--'} · DEV ${avgRor.dev !== null ? avgRor.dev.toFixed(1) : '--'}`;
 
       eventsList.replaceChildren();
       for (const ev of batch.summary.events) {

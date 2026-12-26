@@ -1,4 +1,5 @@
 import type { BatchMetadata } from './batchTypes.ts';
+import type { RoastSummary } from './roastEngine.ts';
 
 /**
  * Calculates weight loss percentage rounded to 1 decimal place.
@@ -71,5 +72,53 @@ export function createDefaultBatchMetadata(
     roastLevel: '',
     rating: null,
     cuppingNotes: '',
+  };
+}
+
+export interface PhaseAvgRor {
+  dry: number | null;
+  mid: number | null;
+  dev: number | null;
+}
+
+function computeSegmentAvgRor(
+  start: { timeSec: number; bt: number } | undefined,
+  end: { timeSec: number; bt: number } | undefined,
+): number | null {
+  if (!start || !end) {
+    return null;
+  }
+  const dtSec = end.timeSec - start.timeSec;
+  if (!Number.isFinite(dtSec) || dtSec <= 0) {
+    return null;
+  }
+  const rate = (end.bt - start.bt) / (dtSec / 60);
+  if (!Number.isFinite(rate)) {
+    return null;
+  }
+  return Math.round(rate * 10) / 10;
+}
+
+/**
+ * Calculates average RoR (°C/min, rounded to 1 decimal) per phase:
+ * - dry: TP -> DRY_END
+ * - mid: DRY_END -> FC_START
+ * - dev: FC_START -> DROP
+ */
+export function calculatePhaseAvgRor(
+  summary: Pick<RoastSummary, 'events'>,
+): PhaseAvgRor {
+  const byType = (type: RoastSummary['events'][number]['type']) =>
+    summary.events.find((e) => e.type === type);
+
+  const tp = byType('TP');
+  const de = byType('DRY_END');
+  const fc = byType('FC_START');
+  const drop = byType('DROP');
+
+  return {
+    dry: computeSegmentAvgRor(tp, de),
+    mid: computeSegmentAvgRor(de, fc),
+    dev: computeSegmentAvgRor(fc, drop),
   };
 }

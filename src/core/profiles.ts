@@ -48,6 +48,7 @@ export interface ModbusConfig {
   autoDropMinSec: number;
   autoDropDropC: number;
   autoDropWindowSec: number;
+  autoDropPeakLookbackSec: number;
   autoEndDelaySec: number;
 }
 
@@ -76,6 +77,7 @@ const DEFAULT_AUTO_EVENTS = {
   autoDropMinSec: 180,
   autoDropDropC: 5.0,
   autoDropWindowSec: 3,
+  autoDropPeakLookbackSec: 20,
   autoEndDelaySec: 15,
 };
 
@@ -216,6 +218,7 @@ export function getPresetConfig(
     base.autoDropMinSec = current.autoDropMinSec;
     base.autoDropDropC = current.autoDropDropC;
     base.autoDropWindowSec = current.autoDropWindowSec;
+    base.autoDropPeakLookbackSec = current.autoDropPeakLookbackSec;
     base.autoEndDelaySec = current.autoEndDelaySec;
   }
 
@@ -351,6 +354,12 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       1,
       10,
       base.autoDropWindowSec,
+    ),
+    autoDropPeakLookbackSec: clampInt(
+      input.autoDropPeakLookbackSec,
+      5,
+      45,
+      base.autoDropPeakLookbackSec,
     ),
     autoEndDelaySec: clampInt(
       input.autoEndDelaySec,

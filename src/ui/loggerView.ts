@@ -76,15 +76,13 @@ function formatCountdown(remainingSec: number): string {
 interface MarkerPluginState {
   events: RoastEvent[];
   theme: ThemeMode;
+  projectionEndLabel: { timeSec: number; bt: number; text: string } | null;
 }
 
 function createEventMarkersPlugin(state: MarkerPluginState): Plugin<'line'> {
   return {
     id: 'pratterEventMarkers',
     afterDatasetsDraw(chart) {
-      if (state.events.length === 0) {
-        return;
-      }
       const xScale = chart.scales.x;
       const yScale = chart.scales.y;
       if (!xScale || !yScale) {
@@ -163,6 +161,39 @@ function createEventMarkersPlugin(state: MarkerPluginState): Plugin<'line'> {
         ctx.fillText(text, pillX, pillY + 0.5);
       });
 
+      // Static label at the end of the FC dashed projection line (no sticky tooltip)
+      if (state.projectionEndLabel) {
+        const proj = state.projectionEndLabel;
+        const rawX = xScale.getPixelForValue(proj.timeSec / 60);
+        const rawY = yScale.getPixelForValue(proj.bt);
+        if (rawX >= chart.chartArea.left && rawX <= chart.chartArea.right + 4) {
+          const text = proj.text;
+          const metrics = ctx.measureText(text);
+          const pillW = metrics.width + 10;
+          const pillH = 17;
+          const pillX = Math.min(
+            chart.chartArea.right - pillW / 2 - 4,
+            Math.max(chart.chartArea.left + pillW / 2 + 4, rawX),
+          );
+          const pillY = Math.min(
+            chart.chartArea.bottom - pillH / 2 - 4,
+            Math.max(chart.chartArea.top + pillH / 2 + 4, rawY - 14),
+          );
+          const projColor = isDark ? '#fbbf24' : '#b45309';
+
+          ctx.fillStyle = labelBg;
+          ctx.strokeStyle = projColor;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(pillX - pillW / 2, pillY - pillH / 2, pillW, pillH, 4);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = projColor;
+          ctx.fillText(text, pillX, pillY + 0.5);
+        }
+      }
+
       ctx.restore();
     },
   };
@@ -207,6 +238,7 @@ export function createLoggerView(
   const markerState: MarkerPluginState = {
     events: [],
     theme: currentTheme,
+    projectionEndLabel: null,
   };
 
   const shell = document.createElement('main');
@@ -509,6 +541,27 @@ export function createLoggerView(
   );
   rorCard.append(rorLbl, rorReadout.root);
 
+  // Dynamic EST. FC Card (visible during ROASTING before FC_START when prediction active)
+  const estFcCard = document.createElement('div');
+  estFcCard.className =
+    'theme-panel hidden flex-col justify-center gap-1 rounded-lg border border-amber-500/50 px-4 py-3';
+  const estFcTop = document.createElement('div');
+  estFcTop.className = 'flex items-center justify-between gap-2';
+  const estFcTitle = document.createElement('span');
+  estFcTitle.className = 'text-[11px] font-bold tracking-wider text-amber-400';
+  estFcTitle.textContent = 'EST. FC';
+  estFcTop.append(estFcTitle);
+
+  const estFcClockEl = document.createElement('div');
+  estFcClockEl.className = 'font-mono-tech text-3xl font-bold text-amber-400';
+  estFcClockEl.textContent = '--:--';
+
+  const estFcSubEl = document.createElement('div');
+  estFcSubEl.className = 'font-mono-tech text-xs theme-text-secondary';
+  estFcSubEl.textContent = 'Sisa --:-- · Target 195 °C';
+
+  estFcCard.append(estFcTop, estFcClockEl, estFcSubEl);
+
   // Dynamic DTR / Target Drop Card (visible prominently after FC_START)
   const dtrCard = document.createElement('div');
   dtrCard.className =
@@ -537,7 +590,7 @@ export function createLoggerView(
 
   dtrCard.append(dtrTop, dtrCountdownEl, dtrSubEl, anomalyReasonEl);
 
-  sideCol.append(etCard, btCard, rorCard, dtrCard);
+  sideCol.append(etCard, btCard, rorCard, estFcCard, dtrCard);
   centerGrid.append(chartCol, sideCol);
 
   // ==================== SAFE-TOUCH FOOTER (min-h 60px) ====================
@@ -1070,6 +1123,9 @@ export function createLoggerView(
           ? 'text-xs font-bold text-red-400'
           : 'text-xs font-bold text-emerald-400';
 
+      estFcCard.classList.add('hidden');
+      estFcCard.classList.remove('flex');
+
       dtrCard.classList.remove('hidden');
       dtrCard.classList.add('flex');
       dtrTitle.textContent = `DTR ${snapshot.dtrTarget.targetDtrPct}% (${(devPct ?? 0).toFixed(1)}%)`;
@@ -1096,15 +1152,29 @@ export function createLoggerView(
         anomalyReasonEl.classList.add('hidden');
       }
     } else if (snapshot.fcPrediction) {
+      const pred = snapshot.fcPrediction;
       etaLabel.textContent = '>FC';
-      etaValue.textContent = formatClock(snapshot.fcPrediction.etaSec);
+      etaValue.textContent = `${formatClock(pred.predictedFcSec)} (-${formatClock(pred.etaFcSec)})`;
       etaValue.className = 'text-xs font-bold text-amber-400';
+
+      if (snapshot.state === 'ROASTING') {
+        estFcCard.classList.remove('hidden');
+        estFcCard.classList.add('flex');
+        estFcClockEl.textContent = formatClock(pred.predictedFcSec);
+        estFcSubEl.textContent = `Sisa -${formatClock(pred.etaFcSec)} · Target ${pred.targetFcTempC} °C`;
+      } else {
+        estFcCard.classList.add('hidden');
+        estFcCard.classList.remove('flex');
+      }
+
       dtrCard.classList.add('hidden');
       dtrCard.classList.remove('flex');
     } else {
       etaLabel.textContent = '>FC';
       etaValue.textContent = '--:--';
       etaValue.className = 'text-xs font-bold text-amber-400';
+      estFcCard.classList.add('hidden');
+      estFcCard.classList.remove('flex');
       dtrCard.classList.add('hidden');
       dtrCard.classList.remove('flex');
     }
@@ -1214,6 +1284,16 @@ export function createLoggerView(
     chart.data.datasets[2].data = etData;
     chart.data.datasets[3].data = projData;
     markerState.events = snapshot.events;
+    markerState.projectionEndLabel =
+      !snapshot.dtrTarget &&
+      snapshot.fcPrediction &&
+      snapshot.fcPrediction.points.length >= 2
+        ? {
+            timeSec: snapshot.fcPrediction.points[snapshot.fcPrediction.points.length - 1].timeSec,
+            bt: snapshot.fcPrediction.points[snapshot.fcPrediction.points.length - 1].bt,
+            text: `~${formatClock(snapshot.fcPrediction.predictedFcSec)}`,
+          }
+        : null;
 
     chart.update('none');
   }

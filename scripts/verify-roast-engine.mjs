@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.4.0-stage4a');
+  assert.equal(parsed.version, 'v0.4.1-stage4a');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);
@@ -547,6 +547,131 @@ test('exportSnapshot/restoreSnapshot restores COOLING state with coolingRemainin
   assert.equal(finished.state, 'FINISHED');
   assert.ok(finished.lastAutoEvent && finished.lastAutoEvent.type === 'COOL_END');
   assert.ok(finished.lastAutoEvent.id >= exported.autoEventSeq);
+});
+
+// 16. v0.4.1 FcPrediction returns etaFcSec, predictedFcSec === elapsedSec + etaFcSec, and targetFcTempC
+test('FcPrediction returns consistent etaFcSec, predictedFcSec, and respects autoFcTempC when enabled', () => {
+  const engineDefault = new RoastEngine({
+    autoChargeEnabled: false,
+    autoFcEnabled: false,
+    rorWindowSec: 30,
+  });
+  const t0 = 1_700_000_000_000;
+  engineDefault.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engineDefault.markCharge();
+  // Confirm TP then climb steadily past 150°C at ~9°C/min
+  for (let s = 1; s <= 15; s += 1) {
+    const bt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engineDefault.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  let bt = 148;
+  let lastSnap = null;
+  for (let s = 16; s <= 65; s += 1) {
+    bt += 9 / 60;
+    lastSnap = engineDefault.pushReading({
+      bt,
+      et: null,
+      timestampMs: t0 + s * 1000,
+    });
+  }
+  assert.ok(lastSnap && lastSnap.fcPrediction, 'Expected active fcPrediction post-TP >= 150°C');
+  const pred = lastSnap.fcPrediction;
+  assert.equal(pred.targetFcTempC, 195);
+  assert.ok(pred.etaFcSec > 0);
+  assert.equal(pred.predictedFcSec, Math.round((lastSnap.elapsedSec + pred.etaFcSec) * 10) / 10);
+  assert.equal(pred.points.length, 2);
+
+  // When autoFcEnabled is true, targetFcTempC should follow autoFcTempC
+  const engineCustom = new RoastEngine({
+    autoChargeEnabled: false,
+    autoFcEnabled: true,
+    autoFcTempC: 198,
+    rorWindowSec: 30,
+  });
+  engineCustom.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engineCustom.markCharge();
+  for (let s = 1; s <= 15; s += 1) {
+    const cbt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engineCustom.pushReading({ bt: cbt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  let bt2 = 152;
+  let snap2 = null;
+  for (let s = 16; s <= 65; s += 1) {
+    bt2 += 9 / 60;
+    snap2 = engineCustom.pushReading({
+      bt: bt2,
+      et: null,
+      timestampMs: t0 + s * 1000,
+    });
+  }
+  assert.ok(snap2 && snap2.fcPrediction);
+  assert.equal(snap2.fcPrediction.targetFcTempC, 198);
+  assert.equal(
+    snap2.fcPrediction.predictedFcSec,
+    Math.round((snap2.elapsedSec + snap2.fcPrediction.etaFcSec) * 10) / 10,
+  );
+});
+
+// 17. v0.4.1 Auto-Drop lookback finds true peak (211.4°C @ 09:57) on gradual dump slope & clears false CRASH
+test('Auto-Drop peak lookback locks true peak (211.4°C @ 09:57) and clears false post-peak CRASH', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: true,
+    autoDropRequireFc: true,
+    autoDropMinSec: 180,
+    autoDropDropC: 5.0,
+    autoDropWindowSec: 3,
+    autoDropPeakLookbackSec: 20,
+    autoEndDelaySec: 15,
+    targetDtrPct: 18,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  // Quick TP confirmation
+  for (let s = 1; s <= 15; s += 1) {
+    const bt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  // FC at 08:00 (480s)
+  for (let s = 440; s <= 480; s += 1) {
+    engine.pushReading({ bt: 189 + (s - 440) * 0.15, et: null, timestampMs: t0 + s * 1000 });
+  }
+  engine.markFcStart();
+
+  // Steady climb to true peak 211.4°C at 09:57 (597s)
+  for (let s = 560; s <= 597; s += 1) {
+    const bt = 206.0 + ((s - 560) / 37) * 5.4;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+
+  // Gradual slope after opening drum door (598..609s, drop < 5°C per 3s window)
+  const slope = [
+    [598, 211.1], [599, 210.7], [600, 210.2], [601, 209.6],
+    [602, 208.9], [603, 208.1], [604, 207.2], [605, 206.2],
+    [606, 205.1], [607, 204.0], [608, 202.8], [609, 201.4],
+  ];
+  for (const [s, bt] of slope) {
+    const snap = engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+    assert.equal(snap.state, 'ROASTING', `Should not trigger yet at ${s}s (${bt}°C)`);
+  }
+
+  // Sharp drop >= 5°C in 3s window triggers at 612s (10:12)
+  engine.pushReading({ bt: 199.8, et: null, timestampMs: t0 + 610_000 });
+  engine.pushReading({ bt: 197.9, et: null, timestampMs: t0 + 611_000 });
+  const dropSnap = engine.pushReading({ bt: 195.8, et: null, timestampMs: t0 + 612_000 });
+
+  // Because DROP is backdated to 597s and 612 - 597 = 15s >= autoEndDelaySec (15s),
+  // cooling delay has already elapsed so state transitions directly to FINISHED.
+  assert.equal(dropSnap.state, 'FINISHED');
+  const dropEv = dropSnap.events.find((e) => e.type === 'DROP');
+  assert.ok(dropEv, 'Expected AUTO DROP event');
+  assert.equal(dropEv.source, 'auto');
+  assert.equal(dropEv.timeSec, 597, `Expected backdated DROP at 597s (09:57), got ${dropEv.timeSec}`);
+  assert.equal(dropEv.bt, 211.4, `Expected backdated DROP at 211.4°C, got ${dropEv.bt}`);
+  assert.equal(dropSnap.elapsedSec, 597);
+  assert.equal(dropSnap.anomaly, null, 'False CRASH warning on dump slope must be cleared');
 });
 
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);

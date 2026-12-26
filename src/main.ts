@@ -60,7 +60,7 @@ import {
 import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.4.0-stage4a';
+const APP_VERSION = 'v0.4.1-stage4a';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
 const DRAFT_SAVE_INTERVAL_MS = 5000;
 
@@ -87,6 +87,7 @@ function extractEngineOptions(cfg: ModbusConfig): RoastEngineOptions {
     autoDropMinSec: cfg.autoDropMinSec,
     autoDropDropC: cfg.autoDropDropC,
     autoDropWindowSec: cfg.autoDropWindowSec,
+    autoDropPeakLookbackSec: cfg.autoDropPeakLookbackSec,
     autoEndDelaySec: cfg.autoEndDelaySec,
   };
 }
@@ -264,7 +265,7 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
     const record: BatchRecord = {
       id,
       schemaVersion: 1,
-      appVersion: 'v0.4.0-stage4a',
+      appVersion: APP_VERSION,
       createdAtIso: iso,
       updatedAtIso: iso,
       sourceMode,
@@ -503,9 +504,9 @@ const reportModal = createReportModal({
     });
     showExportToast(res.status, res.filename);
   },
-  async onExportPng(batch) {
+  async onExportPng(batch, theme) {
     const filename = buildBatchFilename(batch, 'png');
-    const content = renderBatchChartPngBase64(batch);
+    const content = renderBatchChartPngBase64(batch, theme);
     const res = await exportFile({
       filename,
       content,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  calculatePhaseAvgRor,
   calculateWeightLossPct,
   createDefaultBatchMetadata,
   generateNextBatchCode,
@@ -24,7 +25,7 @@ function makeSampleBatch(overrides = {}) {
   const base = {
     id: 'batch_test_1',
     schemaVersion: 1,
-    appVersion: 'v0.4.0-stage4a',
+    appVersion: 'v0.4.1-stage4a',
     createdAtIso: '2026-12-26T08:30:00.000Z',
     updatedAtIso: '2026-12-26T08:45:00.000Z',
     sourceMode: 'LIVE',
@@ -40,7 +41,7 @@ function makeSampleBatch(overrides = {}) {
       cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
     },
     summary: {
-      version: 'v0.4.0-stage4a',
+      version: 'v0.4.1-stage4a',
       exportedAtIso: '2026-12-26T08:45:00.000Z',
       targetDtrPct: 18,
       rorWindowSec: 30,
@@ -141,7 +142,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   const b1 = makeSampleBatch();
   const singleParsed = JSON.parse(buildBatchJson(b1));
   assert.equal(singleParsed.schemaVersion, 1);
-  assert.equal(singleParsed.appVersion, 'v0.4.0-stage4a');
+  assert.equal(singleParsed.appVersion, 'v0.4.1-stage4a');
   assert.equal(singleParsed.meta.weightLossPct, 14.5);
   assert.equal(singleParsed.points.length, 4);
 
@@ -150,10 +151,43 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   );
   assert.equal(backupParsed.exportType, 'full_backup');
   assert.equal(backupParsed.schemaVersion, 1);
-  assert.equal(backupParsed.appVersion, 'v0.4.0-stage4a');
+  assert.equal(backupParsed.appVersion, 'v0.4.1-stage4a');
   assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
   assert.equal(backupParsed.batchCount, 1);
   assert.equal(backupParsed.batches[0].id, b1.id);
+});
+
+test('calculatePhaseAvgRor computes TP->DE, DE->FC, and FC->DROP average RoR (15.4, 9.9, 8.4)', () => {
+  const result = calculatePhaseAvgRor({
+    events: [
+      { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 208.0, et: null },
+      { type: 'TP', label: 'TP', timeSec: 78, bt: 108.8, et: null },
+      { type: 'DRY_END', label: 'DE', timeSec: 240, bt: 150.3, et: null },
+      { type: 'FC_START', label: 'FC', timeSec: 512, bt: 195.0, et: null },
+      { type: 'DROP', label: 'DROP', timeSec: 624, bt: 210.7, et: null },
+    ],
+  });
+  assert.deepEqual(result, { dry: 15.4, mid: 9.9, dev: 8.4 });
+});
+
+test('calculatePhaseAvgRor returns null safely for missing events or non-positive durations', () => {
+  const missing = calculatePhaseAvgRor({
+    events: [
+      { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 205, et: null },
+      { type: 'DRY_END', label: 'DE', timeSec: 240, bt: 150, et: null },
+    ],
+  });
+  assert.deepEqual(missing, { dry: null, mid: null, dev: null });
+
+  const zeroDur = calculatePhaseAvgRor({
+    events: [
+      { type: 'TP', label: 'TP', timeSec: 80, bt: 105, et: null },
+      { type: 'DRY_END', label: 'DE', timeSec: 80, bt: 150, et: null },
+      { type: 'FC_START', label: 'FC', timeSec: 200, bt: 195, et: null },
+      { type: 'DROP', label: 'DROP', timeSec: 190, bt: 205, et: null },
+    ],
+  });
+  assert.deepEqual(zeroDur, { dry: null, mid: 22.5, dev: null });
 });
 
 console.log(`\nAll ${passed} Exporter & BatchMath verification tests passed.`);

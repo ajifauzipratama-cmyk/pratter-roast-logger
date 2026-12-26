@@ -299,21 +299,23 @@ export function createSettingsModal(
   const autoDropMinSecInput = createNumberInput('cfg-ad-min-sec', 60, 900, 10);
   const autoDropDropInput = createNumberInput('cfg-ad-drop', 2, 20, 0.5);
   const autoDropWinInput = createNumberInput('cfg-ad-win', 1, 10, 1);
+  const autoDropLookbackInput = createNumberInput('cfg-ad-lookback', 5, 45, 1);
   const autoEndDelayInput = createNumberInput('cfg-auto-end-sec', 0, 300, 5);
 
   const autoDropGrid = document.createElement('div');
-  autoDropGrid.className = 'grid grid-cols-2 gap-2.5 sm:grid-cols-4';
+  autoDropGrid.className = 'grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5';
   autoDropGrid.append(
     wrapField('Min Durasi (dtk)', autoDropMinSecInput),
     wrapField('Drop ≥ (°C)', autoDropDropInput),
     wrapField('Jendela (dtk)', autoDropWinInput),
+    wrapField('Lookback Puncak (dtk)', autoDropLookbackInput),
     wrapField('Auto-End Cooling (dtk)', autoEndDelayInput),
   );
 
   const autoNote = document.createElement('p');
   autoNote.className = 'text-[11px] leading-relaxed text-zinc-400';
   autoNote.textContent =
-    'Catatan: Auto FC Start dimatikan secara default karena suhu FC berbeda tiap biji. Auto-End = 0 detik berarti sesi langsung selesai (FINISHED) saat DROP.';
+    'Lookback Puncak: rentang tarik mundur mencari puncak suhu tertinggi saat drop. Auto FC Start dimatikan secara default karena suhu FC berbeda tiap biji. Auto-End = 0 detik berarti sesi langsung selesai (FINISHED) saat DROP.';
 
   autoBox.append(
     autoTitle,
@@ -459,7 +461,7 @@ export function createSettingsModal(
   const aboutTitle = document.createElement('h3');
   aboutTitle.className =
     'text-xs font-semibold uppercase tracking-wider text-zinc-300';
-  aboutTitle.textContent = 'Tentang & Keamanan · v0.4.0-stage4a';
+  aboutTitle.textContent = 'Tentang & Keamanan · v0.4.1-stage4a';
 
   const safetyText = document.createElement('p');
   safetyText.className = 'leading-relaxed text-zinc-300';
@@ -526,6 +528,7 @@ export function createSettingsModal(
       autoDropMinSec: Number(autoDropMinSecInput.value),
       autoDropDropC: Number(autoDropDropInput.value),
       autoDropWindowSec: Number(autoDropWinInput.value),
+      autoDropPeakLookbackSec: Number(autoDropLookbackInput.value),
       autoEndDelaySec: Number(autoEndDelayInput.value),
     };
   }
@@ -565,6 +568,7 @@ export function createSettingsModal(
     autoDropMinSecInput.value = String(cfg.autoDropMinSec);
     autoDropDropInput.value = String(cfg.autoDropDropC);
     autoDropWinInput.value = String(cfg.autoDropWindowSec);
+    autoDropLookbackInput.value = String(cfg.autoDropPeakLookbackSec);
     autoEndDelayInput.value = String(cfg.autoEndDelaySec);
 
     syncEtFieldHint();
@@ -737,6 +741,15 @@ export function createSettingsModal(
       auto.autoDropWindowSec > 10
     ) {
       showError('Jendela Auto-Drop harus antara 1–10 detik.');
+      return;
+    }
+
+    if (
+      !Number.isFinite(auto.autoDropPeakLookbackSec) ||
+      auto.autoDropPeakLookbackSec < 5 ||
+      auto.autoDropPeakLookbackSec > 45
+    ) {
+      showError('Lookback Puncak Auto-Drop harus antara 5–45 detik.');
       return;
     }
 

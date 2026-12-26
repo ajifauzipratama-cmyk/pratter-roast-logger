@@ -45,8 +45,11 @@ export interface ProjectionPoint {
 
 export interface FcPrediction {
   targetBt: number;
+  targetFcTempC: number;
   etaSec: number;
+  etaFcSec: number;
   targetTimeSec: number;
+  predictedFcSec: number;
   points: ProjectionPoint[];
 }
 
@@ -87,6 +90,7 @@ export interface RoastEngineOptions {
   autoDropMinSec: number;
   autoDropDropC: number;
   autoDropWindowSec: number;
+  autoDropPeakLookbackSec: number;
   autoEndDelaySec: number;
 }
 
@@ -254,6 +258,7 @@ export class RoastEngine {
       autoDropMinSec: clamp(options.autoDropMinSec ?? 180, 60, 900),
       autoDropDropC: clamp(options.autoDropDropC ?? 5.0, 2, 20),
       autoDropWindowSec: clamp(options.autoDropWindowSec ?? 3, 1, 10),
+      autoDropPeakLookbackSec: clamp(options.autoDropPeakLookbackSec ?? 20, 5, 45),
       autoEndDelaySec: clamp(options.autoEndDelaySec ?? 15, 0, 300),
     };
   }
@@ -312,6 +317,9 @@ export class RoastEngine {
     }
     if (next.autoDropWindowSec !== undefined) {
       this.options.autoDropWindowSec = clamp(next.autoDropWindowSec, 1, 10);
+    }
+    if (next.autoDropPeakLookbackSec !== undefined) {
+      this.options.autoDropPeakLookbackSec = clamp(next.autoDropPeakLookbackSec, 5, 45);
     }
     if (next.autoEndDelaySec !== undefined) {
       this.options.autoEndDelaySec = clamp(next.autoEndDelaySec, 0, 300);
@@ -607,24 +615,49 @@ export class RoastEngine {
       return null;
     }
 
-    let peakPoint: RoastPoint | null = null;
+    // Step A: Trigger check using short autoDropWindowSec
+    let windowPeak: RoastPoint | null = null;
     for (let i = 0; i < this.points.length; i += 1) {
       const pt = this.points[i];
       if (pt.timeSec >= currentTimeSec) {
         continue;
       }
       if (currentTimeSec - pt.timeSec <= this.options.autoDropWindowSec) {
-        if (!peakPoint || pt.bt > peakPoint.bt) {
-          peakPoint = pt;
+        if (!windowPeak || pt.bt > windowPeak.bt) {
+          windowPeak = pt;
         }
       }
     }
 
-    if (!peakPoint || peakPoint.bt - currentBt < this.options.autoDropDropC) {
+    if (!windowPeak || windowPeak.bt - currentBt < this.options.autoDropDropC) {
       return null;
     }
 
-    const dropTimeSec = round1(peakPoint.timeSec);
+    // Step B: Look back up to autoDropPeakLookbackSec to locate true highest BT peak
+    // (never before FC_START if recorded, or before TP).
+    const fcEv = this.getEvent('FC_START');
+    const tpEv = this.getEvent('TP');
+    const lowerBound = Math.max(
+      0,
+      currentTimeSec - this.options.autoDropPeakLookbackSec,
+      fcEv ? fcEv.timeSec : 0,
+      tpEv ? tpEv.timeSec : 0,
+    );
+
+    let peakPoint: RoastPoint | null = null;
+    for (let i = 0; i < this.points.length; i += 1) {
+      const pt = this.points[i];
+      if (pt.timeSec < lowerBound || pt.timeSec >= currentTimeSec) {
+        continue;
+      }
+      if (!peakPoint || pt.bt >= peakPoint.bt) {
+        peakPoint = pt;
+      }
+    }
+    const chosenPeak = peakPoint ?? windowPeak;
+
+    // Step C: Backdate DROP, elapsedSec, phases/DTR%, and cooling delay to chosenPeak
+    const dropTimeSec = round1(chosenPeak.timeSec);
     const dropTimestampMs = this.chargeTimestampMs + Math.round(dropTimeSec * 1000);
     this.dropTimestampMs = dropTimestampMs;
     this.elapsedSec = dropTimeSec;
@@ -633,11 +666,14 @@ export class RoastEngine {
       type: 'DROP',
       label: EVENT_LABELS.DROP,
       timeSec: dropTimeSec,
-      bt: round1(peakPoint.bt),
-      et: peakPoint.et !== null ? round1(peakPoint.et) : null,
+      bt: round1(chosenPeak.bt),
+      et: chosenPeak.et !== null ? round1(chosenPeak.et) : null,
       source: 'auto',
       auto: true,
     });
+
+    // Step D: Clear false post-peak CRASH/FLICK trackers triggered during the dump slope
+    this.resetPostFcTrackers();
 
     const coolingElapsedSec = (currentTimestampMs - dropTimestampMs) / 1000;
     if (this.options.autoEndDelaySec > 0 && coolingElapsedSec < this.options.autoEndDelaySec) {
@@ -646,7 +682,7 @@ export class RoastEngine {
       this.state = 'FINISHED';
     }
 
-    return this.createAutoNotice('DROP', 'AUTO DROP', peakPoint.bt, dropTimeSec);
+    return this.createAutoNotice('DROP', 'AUTO DROP', chosenPeak.bt, dropTimeSec);
   }
 
   private computeSmoothedRor(timeSec: number, bt: number): number | null {
@@ -999,31 +1035,47 @@ export class RoastEngine {
     if (this.state !== 'ROASTING' || this.getEvent('FC_START')) {
       return null;
     }
+    if (!this.tpConfirmed && !this.getEvent('TP')) {
+      return null;
+    }
     if (this.lastBt === null || this.lastRor === null) {
       return null;
     }
     if (this.lastBt < 150 || this.lastRor <= 1.0) {
       return null;
     }
-    const deltaBt = DEFAULT_FC_TARGET_BT - this.lastBt;
+
+    const targetFcTempC = this.options.autoFcEnabled
+      ? this.options.autoFcTempC
+      : DEFAULT_FC_TARGET_BT;
+    const baseElapsed = round1(this.elapsedSec);
+    const deltaBt = targetFcTempC - this.lastBt;
+
     if (deltaBt <= 0) {
       return {
-        targetBt: DEFAULT_FC_TARGET_BT,
+        targetBt: targetFcTempC,
+        targetFcTempC,
         etaSec: 0,
-        targetTimeSec: round1(this.elapsedSec),
+        etaFcSec: 0,
+        targetTimeSec: baseElapsed,
+        predictedFcSec: baseElapsed,
         points: [],
       };
     }
-    const etaSec = (deltaBt / this.lastRor) * 60;
-    const targetTimeSec = this.elapsedSec + etaSec;
+
+    const etaFcSec = Math.max(0, Math.round((deltaBt / this.lastRor) * 60));
+    const predictedFcSec = round1(baseElapsed + etaFcSec);
 
     return {
-      targetBt: DEFAULT_FC_TARGET_BT,
-      etaSec: Math.round(etaSec),
-      targetTimeSec: round1(targetTimeSec),
+      targetBt: targetFcTempC,
+      targetFcTempC,
+      etaSec: etaFcSec,
+      etaFcSec,
+      targetTimeSec: predictedFcSec,
+      predictedFcSec,
       points: [
-        { timeSec: round1(this.elapsedSec), bt: round1(this.lastBt) },
-        { timeSec: round1(targetTimeSec), bt: DEFAULT_FC_TARGET_BT },
+        { timeSec: baseElapsed, bt: round1(this.lastBt) },
+        { timeSec: predictedFcSec, bt: targetFcTempC },
       ],
     };
   }
@@ -1332,7 +1384,7 @@ export class RoastEngine {
     }
 
     return {
-      version: 'v0.4.0-stage4a',
+      version: 'v0.4.1-stage4a',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,
