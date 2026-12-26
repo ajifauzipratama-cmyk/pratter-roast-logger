@@ -1,5 +1,4 @@
 import type { SerialDeviceInfo } from '@leeskies/capacitor-usb-serial';
-import { formatTemperature } from '../core/modbus.ts';
 import {
   MODBUS_PRESETS,
   formatSerialLine,
@@ -17,6 +16,7 @@ import type {
 const MAX_LOG_LINES = 200;
 
 export interface DiagnosticViewHandlers {
+  onBackToLogger: () => void;
   onScanDevices: () => void;
   onRequestPermission: (device: SerialDeviceInfo) => void;
   onConnectDevice: (device: SerialDeviceInfo) => void;
@@ -110,6 +110,25 @@ function badgeClassForState(state: ConnectionState): string {
   }
 }
 
+function createInlineTempDisplay(colorClass: string): {
+  root: HTMLDivElement;
+  numEl: HTMLSpanElement;
+} {
+  const root = document.createElement('div');
+  root.className = `temp-readout-inline font-mono-tech mt-1 font-bold tracking-tight ${colorClass}`;
+
+  const numEl = document.createElement('span');
+  numEl.className = 'text-4xl sm:text-5xl';
+  numEl.textContent = '---.-';
+
+  const unitEl = document.createElement('span');
+  unitEl.className = 'text-lg opacity-80 sm:text-xl';
+  unitEl.textContent = '°C';
+
+  root.append(numEl, unitEl);
+  return { root, numEl };
+}
+
 export function createDiagnosticView(
   root: HTMLElement,
   options: {
@@ -124,12 +143,13 @@ export function createDiagnosticView(
   let currentConnectionState: ConnectionState = 'DISCONNECTED';
   let currentActiveDeviceId: string | null = null;
   let currentDevices: SerialDeviceInfo[] = [];
+  let currentConfig: ModbusConfig = { ...options.initialConfig };
   let logPaused = false;
   const logEntries: HexLogEntry[] = [];
 
   const shell = document.createElement('main');
   shell.className =
-    'safe-area-shell mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-4';
+    'safe-area-shell mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-4 bg-[#0b0d10] text-zinc-100';
 
   // ==================== HEADER ====================
   const header = document.createElement('header');
@@ -139,16 +159,28 @@ export function createDiagnosticView(
   const headerRow = document.createElement('div');
   headerRow.className = 'flex flex-wrap items-center justify-between gap-3';
 
+  const leftHead = document.createElement('div');
+  leftHead.className = 'flex flex-wrap items-center gap-3';
+
+  const backBtn = document.createElement('button');
+  backBtn.type = 'button';
+  backBtn.className =
+    'cursor-pointer rounded-md border border-sky-500/60 bg-sky-500/15 px-3 py-1.5 text-xs font-bold text-sky-300 transition hover:bg-sky-500/25';
+  backBtn.textContent = '← Kembali ke Logger';
+  backBtn.addEventListener('click', () => handlers.onBackToLogger());
+
   const titleWrap = document.createElement('div');
   const title = document.createElement('h1');
-  title.className = 'text-xl font-bold tracking-wide text-zinc-100';
-  title.textContent = 'Pratter Roast Logger';
+  title.className = 'text-lg font-bold tracking-wide text-zinc-100';
+  title.textContent = 'Diagnostik USB & Modbus HEX';
 
   const subtitle = document.createElement('p');
-  subtitle.className = 'mt-0.5 text-xs text-zinc-400';
+  subtitle.className = 'text-xs text-zinc-400';
   subtitle.textContent =
-    'Tahap 2 — Mesin Modbus RTU Read-Only & Layar Diagnostik TX/RX';
+    'Polling & sesi roasting tetap berjalan saat membuka layar ini.';
   titleWrap.append(title, subtitle);
+
+  leftHead.append(backBtn, titleWrap);
 
   const badgeRow = document.createElement('div');
   badgeRow.className = 'flex flex-wrap items-center gap-2';
@@ -177,10 +209,10 @@ export function createDiagnosticView(
   keepAwakeBtn.addEventListener('click', () => handlers.onToggleKeepAwake());
 
   badgeRow.append(readOnlyBadge, versionBadge, platformBadge, keepAwakeBtn);
-  headerRow.append(titleWrap, badgeRow);
+  headerRow.append(leftHead, badgeRow);
   header.append(headerRow);
 
-  // ==================== MAIN GRID (Landscape Tablet Optimized) ====================
+  // ==================== MAIN GRID ====================
   const grid = document.createElement('div');
   grid.className = 'grid flex-1 grid-cols-1 gap-4 lg:grid-cols-12';
 
@@ -224,34 +256,28 @@ export function createDiagnosticView(
   // BT card
   const btCard = document.createElement('div');
   btCard.className =
-    'rounded-lg border border-amber-500/35 bg-[#0f1318] p-4';
+    'rounded-lg border border-sky-500/35 bg-[#0f1318] p-4';
   const btLabel = document.createElement('div');
-  btLabel.className = 'flex items-center justify-between text-xs font-bold tracking-wider text-amber-400';
+  btLabel.className = 'text-xs font-bold tracking-wider text-sky-400';
   btLabel.textContent = 'BT (BEAN TEMP)';
-  const btValueEl = document.createElement('div');
-  btValueEl.className =
-    'font-mono-tech mt-1 text-5xl font-bold tracking-tight text-amber-300 sm:text-6xl';
-  btValueEl.textContent = '---.- °C';
+  const btDisplay = createInlineTempDisplay('text-sky-300');
   const btRawEl = document.createElement('div');
   btRawEl.className = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
   btRawEl.textContent = 'RAW: --';
-  btCard.append(btLabel, btValueEl, btRawEl);
+  btCard.append(btLabel, btDisplay.root, btRawEl);
 
   // ET card
   const etCard = document.createElement('div');
   etCard.className =
-    'rounded-lg border border-cyan-500/35 bg-[#0f1318] p-4';
+    'rounded-lg border border-rose-500/35 bg-[#0f1318] p-4';
   const etLabel = document.createElement('div');
-  etLabel.className = 'flex items-center justify-between text-xs font-bold tracking-wider text-cyan-400';
+  etLabel.className = 'flex items-center justify-between gap-2 text-xs font-bold tracking-wider text-rose-400';
   etLabel.textContent = 'ET (EXHAUST TEMP)';
-  const etValueEl = document.createElement('div');
-  etValueEl.className =
-    'font-mono-tech mt-1 text-5xl font-bold tracking-tight text-cyan-300 sm:text-6xl';
-  etValueEl.textContent = '---.- °C';
+  const etDisplay = createInlineTempDisplay('text-rose-300');
   const etRawEl = document.createElement('div');
   etRawEl.className = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
   etRawEl.textContent = 'RAW: --';
-  etCard.append(etLabel, etValueEl, etRawEl);
+  etCard.append(etLabel, etDisplay.root, etRawEl);
 
   tempCards.append(btCard, etCard);
 
@@ -285,13 +311,13 @@ export function createDiagnosticView(
   presetSelectWrap.className = 'min-w-[220px] flex-1';
 
   const presetLabel = document.createElement('label');
-  presetLabel.htmlFor = 'quick-preset-select';
+  presetLabel.htmlFor = 'diag-preset-select';
   presetLabel.className =
     'mb-1 block text-xs font-semibold uppercase tracking-wider text-zinc-400';
   presetLabel.textContent = 'Preset Mesin';
 
   const presetSelect = document.createElement('select');
-  presetSelect.id = 'quick-preset-select';
+  presetSelect.id = 'diag-preset-select';
   presetSelect.className =
     'font-mono-tech w-full rounded-md border border-zinc-700 bg-[#0d1117] px-3 py-2 text-sm text-zinc-100 focus:border-amber-500 focus:outline-none';
   for (const preset of MODBUS_PRESETS) {
@@ -571,9 +597,20 @@ export function createDiagnosticView(
   }
 
   function setConfig(cfg: ModbusConfig): void {
+    currentConfig = { ...cfg };
     presetSelect.value = cfg.presetId;
-    serialSummaryEl.textContent = `${formatSerialLine(cfg)} · DIV /${cfg.divider} · ${cfg.signed ? 'int16' : 'uint16'} · Poll ${cfg.pollIntervalMs}ms · TO ${cfg.timeoutMs}ms · Delay ${cfg.turnaroundDelayMs}ms`;
-    mappingSummary.textContent = `BT S${cfg.btSlaveId}:@${cfg.btRegister} | ET S${cfg.etSlaveId}:@${cfg.etRegister}`;
+    serialSummaryEl.textContent = `${formatSerialLine(cfg)} · DIV /${cfg.divider} · ${cfg.signed ? 'int16' : 'uint16'} · Poll ${cfg.pollIntervalMs}ms · TO ${cfg.timeoutMs}ms`;
+    mappingSummary.textContent = cfg.enableEt
+      ? `BT S${cfg.btSlaveId}:@${cfg.btRegister} | ET S${cfg.etSlaveId}:@${cfg.etRegister}`
+      : `BT S${cfg.btSlaveId}:@${cfg.btRegister} | ET: OFF`;
+
+    etCard.classList.toggle('opacity-50', !cfg.enableEt);
+    if (!cfg.enableEt) {
+      etDisplay.numEl.textContent = '---.-';
+      etRawEl.textContent = 'NONAKTIF (Single-Sensor BT)';
+    } else if (etRawEl.textContent === 'NONAKTIF (Single-Sensor BT)') {
+      etRawEl.textContent = 'RAW: --';
+    }
   }
 
   function renderDevices(devices: SerialDeviceInfo[]): void {
@@ -701,24 +738,35 @@ export function createDiagnosticView(
 
   function setReading(reading: TemperatureReading | null): void {
     if (!reading) {
-      btValueEl.textContent = formatTemperature(null);
-      etValueEl.textContent = formatTemperature(null);
+      btDisplay.numEl.textContent = '---.-';
       btRawEl.textContent = 'RAW: --';
-      etRawEl.textContent = 'RAW: --';
+      etDisplay.numEl.textContent = '---.-';
+      etRawEl.textContent = currentConfig.enableEt
+        ? 'RAW: --'
+        : 'NONAKTIF (Single-Sensor BT)';
       lastUpdateEl.textContent = 'Update: --:--:--.---';
       return;
     }
 
-    btValueEl.textContent = formatTemperature(reading.bt);
-    etValueEl.textContent = formatTemperature(reading.et);
+    btDisplay.numEl.textContent =
+      reading.bt !== null ? reading.bt.toFixed(1) : '---.-';
     btRawEl.textContent =
       reading.btRaw !== null
         ? `RAW: ${reading.btRaw} (0x${(reading.btRaw & 0xffff).toString(16).toUpperCase().padStart(4, '0')})`
         : 'RAW: --';
-    etRawEl.textContent =
-      reading.etRaw !== null
-        ? `RAW: ${reading.etRaw} (0x${(reading.etRaw & 0xffff).toString(16).toUpperCase().padStart(4, '0')})`
-        : 'RAW: --';
+
+    if (currentConfig.enableEt) {
+      etDisplay.numEl.textContent =
+        reading.et !== null ? reading.et.toFixed(1) : '---.-';
+      etRawEl.textContent =
+        reading.etRaw !== null
+          ? `RAW: ${reading.etRaw} (0x${(reading.etRaw & 0xffff).toString(16).toUpperCase().padStart(4, '0')})`
+          : 'RAW: --';
+    } else {
+      etDisplay.numEl.textContent = '---.-';
+      etRawEl.textContent = 'NONAKTIF (Single-Sensor BT)';
+    }
+
     lastUpdateEl.textContent = `Update: ${formatTimeMs(reading.timestamp)}`;
   }
 
@@ -739,7 +787,6 @@ export function createDiagnosticView(
       : 'font-mono-tech cursor-pointer rounded border border-zinc-600 bg-[#1a2029] px-2.5 py-1 text-xs font-semibold text-zinc-200 transition hover:border-amber-500/60 hover:text-amber-300 disabled:opacity-50';
   }
 
-  // Initial state
   setConfig(options.initialConfig);
   if (isAndroidNative) {
     showDeviceMessage(
@@ -748,7 +795,7 @@ export function createDiagnosticView(
     );
   } else {
     showDeviceMessage(
-      'Mode Web Preview: USB Serial OTG hanya aktif di APK Android native. Anda tetap dapat menguji modal Settings, preset Modbus, dan tampilan layar di browser ini tanpa crash.',
+      'Mode Web Preview: USB Serial OTG hanya aktif di APK Android native. Kembali ke Logger dan klik badge LIVE -> MOCK untuk simulasi kurva roasting lengkap.',
       'info',
     );
   }

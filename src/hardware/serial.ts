@@ -47,6 +47,7 @@ export interface SerialClientCallbacks {
   onReading?: (reading: TemperatureReading) => void;
   onCounters?: (counters: DiagnosticCounters) => void;
   onLog?: (entry: HexLogEntry) => void;
+  onError?: (message: string | null) => void;
 }
 
 interface PendingRequest {
@@ -107,6 +108,7 @@ export class ModbusSerialClient {
 
   private state: ConnectionState = 'DISCONNECTED';
   private activeDeviceId: string | null = null;
+  private lastDeviceId: string | null = null;
   private activePortId: string | null = null;
   private listeners: PluginListenerHandle[] = [];
 
@@ -120,6 +122,8 @@ export class ModbusSerialClient {
   private pollingActive = false;
   private cycleInFlight = false;
   private sessionToken = 0;
+  private consecutiveFailures = 0;
+  private errorBannerActive = false;
 
   private counters: DiagnosticCounters = {
     tx: 0,
@@ -141,6 +145,10 @@ export class ModbusSerialClient {
 
   getActiveDeviceId(): string | null {
     return this.activeDeviceId;
+  }
+
+  getLastDeviceId(): string | null {
+    return this.lastDeviceId;
   }
 
   getConfig(): ModbusConfig {
@@ -171,6 +179,18 @@ export class ModbusSerialClient {
 
   private emitCounters(): void {
     this.callbacks.onCounters?.({ ...this.counters });
+  }
+
+  private notifyError(message: string | null): void {
+    if (message === null) {
+      if (this.errorBannerActive) {
+        this.errorBannerActive = false;
+        this.callbacks.onError?.(null);
+      }
+      return;
+    }
+    this.errorBannerActive = true;
+    this.callbacks.onError?.(message);
   }
 
   private log(direction: LogDirection, text: string): void {
@@ -272,16 +292,20 @@ export class ModbusSerialClient {
       if (event.portId !== this.activePortId) {
         return;
       }
-      this.log('ERR', `Serial error (port=${portId}): ${event.message}`);
-      void this.disconnect('Serial error');
+      const msg = `Serial error (port=${portId}): ${event.message}`;
+      this.log('ERR', msg);
+      this.notifyError(msg);
+      void this.disconnect('Serial error', true);
     });
 
     const detachedHandle = await UsbSerial.addListener('detached', (event) => {
       if (event.deviceId !== this.activeDeviceId) {
         return;
       }
-      this.log('ERR', `Perangkat USB dicabut (deviceId=${deviceId}).`);
-      void this.disconnect('Perangkat USB dicabut');
+      const msg = `Perangkat USB dicabut (deviceId=${deviceId}).`;
+      this.log('ERR', msg);
+      this.notifyError(msg);
+      void this.disconnect('Perangkat USB dicabut', true);
     });
 
     this.listeners = [dataHandle, errorHandle, detachedHandle];
@@ -311,11 +335,13 @@ export class ModbusSerialClient {
 
   async connect(deviceId: string): Promise<void> {
     if (this.state !== 'DISCONNECTED') {
-      await this.disconnect('Reconnect diminta');
+      await this.disconnect('Reconnect diminta', true);
     }
 
     this.sessionToken += 1;
     const token = this.sessionToken;
+    this.consecutiveFailures = 0;
+    this.lastDeviceId = deviceId;
     this.setState('CONNECTING');
     this.log('SYS', `Membuka port USB ${deviceId} (portNum=0)...`);
 
@@ -331,33 +357,72 @@ export class ModbusSerialClient {
 
       await this.applySerialParameters(portId, this.config);
       if (token !== this.sessionToken) {
-        await this.disconnect('Connect dibatalkan');
+        await this.disconnect('Connect dibatalkan', true);
         return;
       }
 
       await this.attachListeners(portId, deviceId);
       if (token !== this.sessionToken) {
-        await this.disconnect('Connect dibatalkan');
+        await this.disconnect('Connect dibatalkan', true);
         return;
       }
 
       await UsbSerial.startReading({ portId });
       if (token !== this.sessionToken) {
-        await this.disconnect('Connect dibatalkan');
+        await this.disconnect('Connect dibatalkan', true);
         return;
       }
 
       this.rxBuffer = [];
+      this.notifyError(null);
       this.setState('CONNECTED');
       this.log(
         'SYS',
         `Terhubung: portId=${portId} | ${formatSerialLine(this.config)}`,
       );
     } catch (err) {
-      this.log('ERR', `Gagal connect: ${getErrorText(err)}`);
+      const msg = `Gagal connect: ${getErrorText(err)}`;
+      this.log('ERR', msg);
+      this.notifyError(msg);
       await this.cleanupHardware();
       this.setState('DISCONNECTED');
       throw err;
+    }
+  }
+
+  /**
+   * Reconnects to the active/last known USB device (or first permitted adapter)
+   * without resetting the active roast session or chart data.
+   */
+  async reconnect(fallbackDeviceId?: string, resumePolling = true): Promise<void> {
+    let targetId = this.activeDeviceId ?? this.lastDeviceId ?? fallbackDeviceId ?? null;
+
+    if (!targetId) {
+      try {
+        const result = await UsbSerial.listDevices();
+        const permitted = result.devices.find((d) => d.hasPermission);
+        if (permitted) {
+          targetId = permitted.deviceId;
+        }
+      } catch (err) {
+        const msg = `Reconnect gagal memindai USB: ${getErrorText(err)}`;
+        this.log('ERR', msg);
+        this.notifyError(msg);
+        throw err;
+      }
+    }
+
+    if (!targetId) {
+      const msg = 'Tidak ada perangkat USB berizin untuk Reconnect.';
+      this.log('ERR', msg);
+      this.notifyError(msg);
+      throw new Error(msg);
+    }
+
+    this.log('SYS', `Mencoba Reconnect ke ${targetId}...`);
+    await this.connect(targetId);
+    if (resumePolling && this.activePortId) {
+      this.startPolling();
     }
   }
 
@@ -383,7 +448,7 @@ export class ModbusSerialClient {
     }
   }
 
-  async disconnect(reason = 'Manual disconnect'): Promise<void> {
+  async disconnect(reason = 'Manual disconnect', preserveError = false): Promise<void> {
     const wasActive =
       this.state !== 'DISCONNECTED' ||
       this.activePortId !== null ||
@@ -402,6 +467,9 @@ export class ModbusSerialClient {
     this.cancelPending(reason);
 
     await this.cleanupHardware();
+    if (!preserveError) {
+      this.notifyError(null);
+    }
     this.setState('DISCONNECTED');
 
     if (wasActive) {
@@ -418,11 +486,12 @@ export class ModbusSerialClient {
       return;
     }
 
+    this.consecutiveFailures = 0;
     this.pollingActive = true;
     this.setState('POLLING');
     this.log(
       'SYS',
-      `Polling dimulai (${this.config.pollIntervalMs} ms, timeout ${this.config.timeoutMs} ms, turnaround ${this.config.turnaroundDelayMs} ms).`,
+      `Polling dimulai (${this.config.pollIntervalMs} ms, timeout ${this.config.timeoutMs} ms, ${this.config.enableEt ? 'BT+ET' : 'BT Only'}).`,
     );
 
     const token = this.sessionToken;
@@ -462,7 +531,7 @@ export class ModbusSerialClient {
     if (!needsSerialUpdate) {
       this.log(
         'SYS',
-        `Konfigurasi Modbus diperbarui (BT S${nextConfig.btSlaveId}:${nextConfig.btRegister}, ET S${nextConfig.etSlaveId}:${nextConfig.etRegister}, FC0${nextConfig.fc}).`,
+        `Konfigurasi diperbarui (${nextConfig.enableEt ? 'BT+ET' : 'BT Only'}, BT S${nextConfig.btSlaveId}:@${nextConfig.btRegister}, FC0${nextConfig.fc}).`,
       );
       return;
     }
@@ -539,7 +608,10 @@ export class ModbusSerialClient {
 
     this.counters.tx += 1;
     this.emitCounters();
-    this.log('TX', `${label} [S${slaveId} FC0${cfg.fc} @${registerAddress} x${quantity}]: ${toHex(request)}`);
+    this.log(
+      'TX',
+      `${label} [S${slaveId} FC0${cfg.fc} @${registerAddress} x${quantity}]: ${toHex(request)}`,
+    );
 
     try {
       await UsbSerial.write({
@@ -590,10 +662,6 @@ export class ModbusSerialClient {
       this.counters.exception += 1;
       this.emitCounters();
       this.log('ERR', `${label} ${parsed.message}: ${toHex(rxFrame)}`);
-    } else if (parsed.errorType === 'crc') {
-      this.counters.crcErr += 1;
-      this.emitCounters();
-      this.log('ERR', `${label} ${parsed.message}: ${toHex(rxFrame)}`);
     } else {
       this.counters.crcErr += 1;
       this.emitCounters();
@@ -618,35 +686,12 @@ export class ModbusSerialClient {
     const cfg = this.config;
 
     try {
-      const canBatch =
-        cfg.btSlaveId === cfg.etSlaveId &&
-        Math.abs(cfg.etRegister - cfg.btRegister) === 1;
-
       let btRaw: number | null = null;
       let etRaw: number | null = null;
       let gotAnyValid = false;
 
-      if (canBatch) {
-        const startAddr = Math.min(cfg.btRegister, cfg.etRegister);
-        const res = await this.transact(
-          'BT+ET',
-          cfg.btSlaveId,
-          startAddr,
-          2,
-          cfg,
-          token,
-        );
-        if (res && res.ok) {
-          gotAnyValid = true;
-          if (cfg.btRegister < cfg.etRegister) {
-            btRaw = res.registers[0] ?? null;
-            etRaw = res.registers[1] ?? null;
-          } else {
-            etRaw = res.registers[0] ?? null;
-            btRaw = res.registers[1] ?? null;
-          }
-        }
-      } else {
+      if (!cfg.enableEt) {
+        // Single-sensor BT Only mode: skip ET completely so no timeout wastes cycle time.
         const btRes = await this.transact(
           'BT',
           cfg.btSlaveId,
@@ -659,43 +704,94 @@ export class ModbusSerialClient {
           btRaw = btRes.registers[0] ?? null;
           gotAnyValid = true;
         }
+      } else {
+        const canBatch =
+          cfg.btSlaveId === cfg.etSlaveId &&
+          Math.abs(cfg.etRegister - cfg.btRegister) === 1;
 
-        if (!this.pollingActive || token !== this.sessionToken) {
-          return;
-        }
+        if (canBatch) {
+          const startAddr = Math.min(cfg.btRegister, cfg.etRegister);
+          const res = await this.transact(
+            'BT+ET',
+            cfg.btSlaveId,
+            startAddr,
+            2,
+            cfg,
+            token,
+          );
+          if (res && res.ok) {
+            gotAnyValid = true;
+            if (cfg.btRegister < cfg.etRegister) {
+              btRaw = res.registers[0] ?? null;
+              etRaw = res.registers[1] ?? null;
+            } else {
+              etRaw = res.registers[0] ?? null;
+              btRaw = res.registers[1] ?? null;
+            }
+          }
+        } else {
+          const btRes = await this.transact(
+            'BT',
+            cfg.btSlaveId,
+            cfg.btRegister,
+            1,
+            cfg,
+            token,
+          );
+          if (btRes && btRes.ok) {
+            btRaw = btRes.registers[0] ?? null;
+            gotAnyValid = true;
+          }
 
-        try {
-          await this.cancellableDelay(cfg.turnaroundDelayMs);
-        } catch {
-          return;
-        }
+          if (!this.pollingActive || token !== this.sessionToken) {
+            return;
+          }
 
-        if (!this.pollingActive || token !== this.sessionToken) {
-          return;
-        }
+          try {
+            await this.cancellableDelay(cfg.turnaroundDelayMs);
+          } catch {
+            return;
+          }
 
-        const etRes = await this.transact(
-          'ET',
-          cfg.etSlaveId,
-          cfg.etRegister,
-          1,
-          cfg,
-          token,
-        );
-        if (etRes && etRes.ok) {
-          etRaw = etRes.registers[0] ?? null;
-          gotAnyValid = true;
+          if (!this.pollingActive || token !== this.sessionToken) {
+            return;
+          }
+
+          const etRes = await this.transact(
+            'ET',
+            cfg.etSlaveId,
+            cfg.etRegister,
+            1,
+            cfg,
+            token,
+          );
+          if (etRes && etRes.ok) {
+            etRaw = etRes.registers[0] ?? null;
+            gotAnyValid = true;
+          }
         }
       }
 
       if (gotAnyValid && token === this.sessionToken && this.pollingActive) {
+        this.consecutiveFailures = 0;
+        this.notifyError(null);
         this.callbacks.onReading?.({
           bt: btRaw !== null ? rawToTemperature(btRaw, cfg.divider) : null,
-          et: etRaw !== null ? rawToTemperature(etRaw, cfg.divider) : null,
+          et:
+            cfg.enableEt && etRaw !== null
+              ? rawToTemperature(etRaw, cfg.divider)
+              : null,
           btRaw,
-          etRaw,
+          etRaw: cfg.enableEt ? etRaw : null,
           timestamp: new Date(),
         });
+      } else if (token === this.sessionToken && this.pollingActive) {
+        this.consecutiveFailures += 1;
+        if (this.consecutiveFailures >= 3) {
+          this.notifyError(
+            `Komunikasi Modbus bermasalah (${this.consecutiveFailures} siklus gagal beruntun). Cek kabel RS485 atau klik Reconnect.`,
+          );
+        }
       }
     } catch (err) {
       this.log('ERR', `Siklus polling error: ${getErrorText(err)}`);

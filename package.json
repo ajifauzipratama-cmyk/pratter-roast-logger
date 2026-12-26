@@ -1,6 +1,6 @@
 {
   "name": "pratter-roast-logger",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,13 +8,15 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test:modbus": "node scripts/verify-modbus.mjs"
+    "test:modbus": "node scripts/verify-modbus.mjs",
+    "test:roast": "node scripts/verify-roast-engine.mjs"
   },
   "dependencies": {
     "@capacitor-community/keep-awake": "^8.0.1",
     "@capacitor/android": "^8.7.2",
     "@capacitor/core": "^8.7.2",
-    "@leeskies/capacitor-usb-serial": "^0.2.0"
+    "@leeskies/capacitor-usb-serial": "^0.2.0",
+    "chart.js": "^4.6.4"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.7.2",

@@ -9,6 +9,7 @@ export type BaudRate = 4800 | 9600 | 19200 | 38400;
 export type SerialParity = 'none' | 'even' | 'odd';
 export type SerialStopBits = 1 | 2;
 export type TempDivider = 1 | 10 | 100;
+export type RorWindowSec = 30 | 60;
 
 export interface ModbusConfig {
   presetId: PresetId;
@@ -26,6 +27,12 @@ export interface ModbusConfig {
   timeoutMs: number;
   turnaroundDelayMs: number;
   signed: boolean;
+  // Stage 3 logger & offline Smart Assist settings (backward-compatible defaults)
+  enableEt: boolean;
+  targetDtrPct: number;
+  rorWindowSec: RorWindowSec;
+  audioAlertEnabled: boolean;
+  autoDropEnabled: boolean;
 }
 
 export interface PresetDefinition {
@@ -53,6 +60,11 @@ export const PRESET_BASIC_AUTONICS: ModbusConfig = {
   timeoutMs: 400,
   turnaroundDelayMs: 80,
   signed: true,
+  enableEt: false,
+  targetDtrPct: 18,
+  rorWindowSec: 30,
+  audioAlertEnabled: true,
+  autoDropEnabled: false,
 };
 
 export const PRESET_PLC_READONLY: ModbusConfig = {
@@ -71,13 +83,18 @@ export const PRESET_PLC_READONLY: ModbusConfig = {
   timeoutMs: 400,
   turnaroundDelayMs: 80,
   signed: true,
+  enableEt: true,
+  targetDtrPct: 18,
+  rorWindowSec: 30,
+  audioAlertEnabled: true,
+  autoDropEnabled: false,
 };
 
 export const MODBUS_PRESETS: readonly PresetDefinition[] = [
   {
     id: 'pratter-basic-autonics',
     label: 'Pratter Basic (Autonics)',
-    description: '9600 8N2 · FC04 · BT Slave 1 (1000) / ET Slave 2 (1000)',
+    description: '9600 8N2 · FC04 · BT Slave 1 (1000) · Single-Sensor default',
     config: PRESET_BASIC_AUTONICS,
   },
   {
@@ -111,20 +128,44 @@ function clampInt(
   return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+function clampNumber(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.round(num * 10) / 10));
+}
+
 export function getPresetConfig(
   presetId: PresetId,
   current?: ModbusConfig,
 ): ModbusConfig {
-  if (presetId === 'pratter-basic-autonics') {
-    return cloneConfig(PRESET_BASIC_AUTONICS);
+  const base =
+    presetId === 'pratter-basic-autonics'
+      ? cloneConfig(PRESET_BASIC_AUTONICS)
+      : presetId === 'pratter-plc-readonly'
+        ? cloneConfig(PRESET_PLC_READONLY)
+        : {
+            ...(current
+              ? cloneConfig(current)
+              : cloneConfig(PRESET_BASIC_AUTONICS)),
+            presetId: 'custom' as const,
+          };
+
+  // Preserve user logger / Smart Assist preferences when switching hardware presets.
+  if (current && presetId !== 'custom') {
+    base.targetDtrPct = current.targetDtrPct;
+    base.rorWindowSec = current.rorWindowSec;
+    base.audioAlertEnabled = current.audioAlertEnabled;
+    base.autoDropEnabled = current.autoDropEnabled;
   }
-  if (presetId === 'pratter-plc-readonly') {
-    return cloneConfig(PRESET_PLC_READONLY);
-  }
-  return {
-    ...(current ? cloneConfig(current) : cloneConfig(PRESET_BASIC_AUTONICS)),
-    presetId: 'custom',
-  };
+
+  return base;
 }
 
 export function sanitizeConfig(raw: unknown): ModbusConfig {
@@ -167,6 +208,9 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       ? input.divider
       : base.divider;
 
+  const rorWindowSec: RorWindowSec =
+    input.rorWindowSec === 60 ? 60 : input.rorWindowSec === 30 ? 30 : base.rorWindowSec;
+
   return {
     presetId,
     baudRate,
@@ -193,6 +237,18 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       base.turnaroundDelayMs,
     ),
     signed: typeof input.signed === 'boolean' ? input.signed : base.signed,
+    enableEt:
+      typeof input.enableEt === 'boolean' ? input.enableEt : base.enableEt,
+    targetDtrPct: clampNumber(input.targetDtrPct, 5, 40, base.targetDtrPct),
+    rorWindowSec,
+    audioAlertEnabled:
+      typeof input.audioAlertEnabled === 'boolean'
+        ? input.audioAlertEnabled
+        : base.audioAlertEnabled,
+    autoDropEnabled:
+      typeof input.autoDropEnabled === 'boolean'
+        ? input.autoDropEnabled
+        : base.autoDropEnabled,
   };
 }
 
@@ -200,7 +256,8 @@ export function formatSerialLine(config: ModbusConfig): string {
   const parityChar =
     config.parity === 'none' ? 'N' : config.parity === 'even' ? 'E' : 'O';
   const fcLabel = `FC0${config.fc}`;
-  return `${config.baudRate} ${config.dataBits}${parityChar}${config.stopBits} · ${fcLabel}`;
+  const sensorLabel = config.enableEt ? 'BT+ET' : 'BT Only';
+  return `${config.baudRate} ${config.dataBits}${parityChar}${config.stopBits} · ${fcLabel} · ${sensorLabel}`;
 }
 
 export function loadConfig(): ModbusConfig {
