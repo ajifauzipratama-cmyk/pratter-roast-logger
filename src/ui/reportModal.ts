@@ -254,7 +254,26 @@ export function createReportModal(
   eventsList.className = 'font-mono-tech max-h-36 space-y-1 overflow-y-auto text-xs';
   eventsBox.append(eventsTitle, eventsList);
 
-  leftCol.append(metricsGrid, deltaWrap, avgRorRow, extraInfoBox, chartWrap, eventsBox);
+  const modChipsBox = document.createElement('div');
+  modChipsBox.className =
+    'hidden rounded-md border border-zinc-800 bg-[#0d1117] px-3 py-2 space-y-1.5';
+  const modChipsTitle = document.createElement('div');
+  modChipsTitle.className =
+    'text-[10px] font-semibold uppercase tracking-wider text-zinc-400';
+  modChipsTitle.textContent = 'Log Modulator (Gas / Airflow / Drum)';
+  const modChipsList = document.createElement('div');
+  modChipsList.className = 'font-mono-tech flex flex-wrap gap-1.5 text-[11px]';
+  modChipsBox.append(modChipsTitle, modChipsList);
+
+  leftCol.append(
+    metricsGrid,
+    deltaWrap,
+    avgRorRow,
+    extraInfoBox,
+    chartWrap,
+    eventsBox,
+    modChipsBox,
+  );
 
   // Right Column: Metadata form + live weight loss
   const form = document.createElement('form');
@@ -879,6 +898,39 @@ export function createReportModal(
         row.className = 'text-sky-200';
         row.textContent = `NOTE ${formatMmSs(note.timeSec)}: ${note.text}`;
         eventsList.append(row);
+      }
+
+      modChipsList.replaceChildren();
+      const mods = Array.isArray(batch.modulators)
+        ? [...batch.modulators].sort((a, b) => a.timeSec - b.timeSec)
+        : [];
+      if (mods.length > 0) {
+        const chipMeta = {
+          gas: {
+            prefix: 'G',
+            cls: 'rounded border border-orange-500/40 bg-orange-500/15 px-1.5 py-0.5 text-orange-300',
+          },
+          airflow: {
+            prefix: 'A',
+            cls: 'rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-cyan-300',
+          },
+          drum: {
+            prefix: 'D',
+            cls: 'rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-violet-300',
+          },
+        } as const;
+        for (const m of mods) {
+          const meta = chipMeta[m.channel];
+          if (!meta) continue;
+          const chip = document.createElement('span');
+          chip.className = meta.cls;
+          const valStr = Number.isInteger(m.value) ? String(m.value) : m.value.toFixed(1);
+          chip.textContent = `${formatMmSs(m.timeSec)} ${meta.prefix}${valStr}`;
+          modChipsList.append(chip);
+        }
+        modChipsBox.classList.remove('hidden');
+      } else {
+        modChipsBox.classList.add('hidden');
       }
 
       batchCodeInput.value = batch.meta.batchCode;

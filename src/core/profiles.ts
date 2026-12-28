@@ -1,4 +1,5 @@
 import type { ReadFunctionCode } from './modbus.ts';
+import type { ModulatorPresets } from './roastEngine.ts';
 
 export type PresetId =
   | 'generic-modbus-pid'
@@ -50,6 +51,8 @@ export interface ModbusConfig {
   autoDropWindowSec: number;
   autoDropPeakLookbackSec: number;
   autoEndDelaySec: number;
+  // v0.5.1 Quick-Tap Modulators presets (0-100)
+  modulatorPresets: ModulatorPresets;
 }
 
 export interface PresetDefinition {
@@ -60,6 +63,62 @@ export interface PresetDefinition {
 }
 
 const STORAGE_KEY = 'pratter-roast-logger.modbus-config.v1';
+
+export const DEFAULT_MODULATOR_PRESETS: ModulatorPresets = {
+  gas: [0, 20, 40, 60, 80, 100],
+  airflow: [0, 25, 50, 75, 100],
+  drum: [40, 50, 60],
+};
+
+function cloneModulatorPresets(presets: ModulatorPresets): ModulatorPresets {
+  return {
+    gas: [...presets.gas],
+    airflow: [...presets.airflow],
+    drum: [...presets.drum],
+  };
+}
+
+/**
+ * Sanitizes an array of modulator preset values (finite 0..100, deduplicated, sorted ascending).
+ * Never returns an empty array: falls back to `fallback` when empty or all invalid.
+ */
+export function sanitizeModulatorPresetArray(
+  raw: unknown,
+  fallback: readonly number[],
+): number[] {
+  if (!Array.isArray(raw)) {
+    return [...fallback];
+  }
+  const unique = new Set<number>();
+  for (const item of raw) {
+    const num = typeof item === 'number' ? item : Number(item);
+    if (Number.isFinite(num) && num >= 0 && num <= 100) {
+      unique.add(Math.round(num * 10) / 10);
+    }
+  }
+  if (unique.size === 0) {
+    return [...fallback];
+  }
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
+/**
+ * Parses a comma-separated modulator preset string (e.g. "0, 20, 40, 60, 80, 100").
+ * Never returns an empty array: falls back to `fallback` when empty or invalid.
+ */
+export function parseModulatorPresetString(
+  raw: string,
+  fallback: readonly number[],
+): number[] {
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parts.length === 0) {
+    return [...fallback];
+  }
+  return sanitizeModulatorPresetArray(parts, fallback);
+}
 
 const DEFAULT_AUTO_EVENTS = {
   autoChargeEnabled: true,
@@ -102,6 +161,7 @@ export const PRESET_BASIC_AUTONICS: ModbusConfig = {
   rorWindowSec: 30,
   audioAlertEnabled: true,
   ...DEFAULT_AUTO_EVENTS,
+  modulatorPresets: cloneModulatorPresets(DEFAULT_MODULATOR_PRESETS),
 };
 
 export const PRESET_PLC_READONLY: ModbusConfig = {
@@ -125,6 +185,7 @@ export const PRESET_PLC_READONLY: ModbusConfig = {
   rorWindowSec: 30,
   audioAlertEnabled: true,
   ...DEFAULT_AUTO_EVENTS,
+  modulatorPresets: cloneModulatorPresets(DEFAULT_MODULATOR_PRESETS),
 };
 
 export const MODBUS_PRESETS: readonly PresetDefinition[] = [
@@ -149,7 +210,10 @@ export const MODBUS_PRESETS: readonly PresetDefinition[] = [
 ];
 
 function cloneConfig(config: ModbusConfig): ModbusConfig {
-  return { ...config };
+  return {
+    ...config,
+    modulatorPresets: cloneModulatorPresets(config.modulatorPresets),
+  };
 }
 
 function clampInt(
@@ -198,7 +262,7 @@ export function getPresetConfig(
             presetId: 'custom' as const,
           };
 
-  // Preserve user logger / Smart Assist / Auto-Events preferences when switching hardware presets.
+  // Preserve user logger / Smart Assist / Auto-Events / modulator presets when switching hardware presets.
   if (current && presetId !== 'custom') {
     base.targetDtrPct = current.targetDtrPct;
     base.rorWindowSec = current.rorWindowSec;
@@ -220,6 +284,7 @@ export function getPresetConfig(
     base.autoDropWindowSec = current.autoDropWindowSec;
     base.autoDropPeakLookbackSec = current.autoDropPeakLookbackSec;
     base.autoEndDelaySec = current.autoEndDelaySec;
+    base.modulatorPresets = cloneModulatorPresets(current.modulatorPresets);
   }
 
   return base;
@@ -276,6 +341,26 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       : input.rorWindowSec === 30
         ? 30
         : base.rorWindowSec;
+
+  const rawModPresets =
+    input.modulatorPresets && typeof input.modulatorPresets === 'object'
+      ? (input.modulatorPresets as Record<string, unknown>)
+      : {};
+
+  const modulatorPresets: ModulatorPresets = {
+    gas: sanitizeModulatorPresetArray(
+      rawModPresets.gas,
+      DEFAULT_MODULATOR_PRESETS.gas,
+    ),
+    airflow: sanitizeModulatorPresetArray(
+      rawModPresets.airflow,
+      DEFAULT_MODULATOR_PRESETS.airflow,
+    ),
+    drum: sanitizeModulatorPresetArray(
+      rawModPresets.drum,
+      DEFAULT_MODULATOR_PRESETS.drum,
+    ),
+  };
 
   return {
     presetId,
@@ -372,6 +457,7 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
       300,
       base.autoEndDelaySec,
     ),
+    modulatorPresets,
   };
 }
 

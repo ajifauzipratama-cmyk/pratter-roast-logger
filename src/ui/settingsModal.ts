@@ -1,6 +1,8 @@
 import {
+  DEFAULT_MODULATOR_PRESETS,
   MODBUS_PRESETS,
   getPresetConfig,
+  parseModulatorPresetString,
   sanitizeConfig,
   type BaudRate,
   type ModbusConfig,
@@ -225,7 +227,40 @@ export function createSettingsModal(
   });
   audioRowWrap.append(audioToggle.row, testAudioBtn);
 
-  smartBox.append(smartTitle, etToggle.row, smartGrid, audioRowWrap);
+  const modPresetWrap = document.createElement('div');
+  modPresetWrap.className = 'space-y-2 border-t border-zinc-800/80 pt-2.5';
+  const modPresetTitle = document.createElement('div');
+  modPresetTitle.className =
+    'text-[11px] font-semibold uppercase tracking-wider text-zinc-300';
+  modPresetTitle.textContent = 'Preset Modulator (Gas / Airflow / Drum)';
+
+  const createTextPresetInput = (id: string, placeholder: string) => {
+    const inp = document.createElement('input');
+    inp.id = id;
+    inp.type = 'text';
+    inp.placeholder = placeholder;
+    inp.className =
+      'font-mono-tech w-full rounded-md border border-zinc-700 bg-[#0d1117] px-2.5 py-2 text-sm text-zinc-100 focus:border-amber-500 focus:outline-none';
+    return inp;
+  };
+  const modGasInput = createTextPresetInput('cfg-mod-gas', '0, 20, 40, 60, 80, 100');
+  const modAirInput = createTextPresetInput('cfg-mod-air', '0, 25, 50, 75, 100');
+  const modDrumInput = createTextPresetInput('cfg-mod-drum', '40, 50, 60');
+
+  const modGrid = document.createElement('div');
+  modGrid.className = 'grid grid-cols-1 gap-2.5 sm:grid-cols-3';
+  modGrid.append(
+    wrapField('Gas (0–100)', modGasInput),
+    wrapField('Airflow (0–100)', modAirInput),
+    wrapField('Drum (0–100)', modDrumInput),
+  );
+  const modHint = document.createElement('p');
+  modHint.className = 'text-[11px] text-zinc-400';
+  modHint.textContent =
+    'Pisahkan dengan koma (angka 0–100). Jika kosong/tidak valid, kembali ke preset default.';
+  modPresetWrap.append(modPresetTitle, modGrid, modHint);
+
+  smartBox.append(smartTitle, etToggle.row, smartGrid, audioRowWrap, modPresetWrap);
 
   // === Section B: Auto-Events (v0.3.1-stage3) ===
   const autoBox = document.createElement('div');
@@ -461,7 +496,7 @@ export function createSettingsModal(
   const aboutTitle = document.createElement('h3');
   aboutTitle.className =
     'text-xs font-semibold uppercase tracking-wider text-zinc-300';
-  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.5.0';
+  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.5.1';
 
   const safetyText = document.createElement('p');
   safetyText.className = 'leading-relaxed text-zinc-300';
@@ -552,6 +587,9 @@ export function createSettingsModal(
     targetDtrInput.value = String(cfg.targetDtrPct);
     rorWindowSelect.value = String(cfg.rorWindowSec);
     audioToggle.input.checked = cfg.audioAlertEnabled;
+    modGasInput.value = cfg.modulatorPresets.gas.join(', ');
+    modAirInput.value = cfg.modulatorPresets.airflow.join(', ');
+    modDrumInput.value = cfg.modulatorPresets.drum.join(', ');
 
     autoChargeToggle.input.checked = cfg.autoChargeEnabled;
     autoChargeMinInput.value = String(cfg.autoChargeMinPreheatC);
@@ -592,6 +630,20 @@ export function createSettingsModal(
         targetDtrPct: Number(targetDtrInput.value) || 18,
         rorWindowSec: Number(rorWindowSelect.value) === 60 ? 60 : 30,
         audioAlertEnabled: audioToggle.input.checked,
+        modulatorPresets: {
+          gas: parseModulatorPresetString(
+            modGasInput.value,
+            DEFAULT_MODULATOR_PRESETS.gas,
+          ),
+          airflow: parseModulatorPresetString(
+            modAirInput.value,
+            DEFAULT_MODULATOR_PRESETS.airflow,
+          ),
+          drum: parseModulatorPresetString(
+            modDrumInput.value,
+            DEFAULT_MODULATOR_PRESETS.drum,
+          ),
+        },
         ...readAutoFieldsFromInputs(),
       });
       applyToInputs(next);
@@ -805,6 +857,20 @@ export function createSettingsModal(
       targetDtrPct,
       rorWindowSec: Number(rorWindowSelect.value) === 60 ? 60 : (30 as RorWindowSec),
       audioAlertEnabled: audioToggle.input.checked,
+      modulatorPresets: {
+        gas: parseModulatorPresetString(
+          modGasInput.value,
+          DEFAULT_MODULATOR_PRESETS.gas,
+        ),
+        airflow: parseModulatorPresetString(
+          modAirInput.value,
+          DEFAULT_MODULATOR_PRESETS.airflow,
+        ),
+        drum: parseModulatorPresetString(
+          modDrumInput.value,
+          DEFAULT_MODULATOR_PRESETS.drum,
+        ),
+      },
       ...auto,
     });
 

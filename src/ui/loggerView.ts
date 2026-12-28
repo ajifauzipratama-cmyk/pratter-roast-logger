@@ -9,9 +9,18 @@ import {
 } from 'chart.js';
 import type { MockSpeed } from '../hardware/mockSerial.ts';
 import type { ConnectionState } from '../hardware/serial.ts';
-import { computeReferenceDeviation } from '../core/batchMath.ts';
+import {
+  buildModulatorStepSeries,
+  computeReferenceDeviation,
+} from '../core/batchMath.ts';
 import type { BatchRecord } from '../core/batchTypes.ts';
-import type { RoastEvent, RoastPoint, RoastSnapshot } from '../core/roastEngine.ts';
+import type {
+  ModulatorChannel,
+  ModulatorPresets,
+  RoastEvent,
+  RoastPoint,
+  RoastSnapshot,
+} from '../core/roastEngine.ts';
 import {
   createChartScopePlugin,
   type ChartScopePluginState,
@@ -42,6 +51,8 @@ export interface LoggerViewHandlers {
   onReconnect: () => void;
   onClearReference: () => void;
   onClearBbp: () => void;
+  onLogModulator: (channel: ModulatorChannel, value: number) => void;
+  onUndoModulator: () => void;
   onPrimaryAction: () => void;
   onUndo: () => void;
   onAddNote: (text: string) => void;
@@ -60,6 +71,7 @@ export interface LoggerViewController {
   }) => void;
   setEnableEt: (enabled: boolean) => void;
   setTargetDtrPct: (pct: number) => void;
+  setModulatorPresets: (presets: ModulatorPresets) => void;
   setReferenceBatch: (ref: BatchRecord | null) => void;
   setSnapshot: (snapshot: RoastSnapshot) => void;
   showToast: (message: string, tone?: 'info' | 'warn' | 'error') => void;
@@ -109,6 +121,7 @@ export function createLoggerView(
     initialTheme: ThemeMode;
     initialEnableEt: boolean;
     initialTargetDtrPct: number;
+    initialModulatorPresets: ModulatorPresets;
     handlers: LoggerViewHandlers;
   },
 ): LoggerViewController {
@@ -116,6 +129,14 @@ export function createLoggerView(
   let currentTheme: ThemeMode = options.initialTheme;
   let enableEt = options.initialEnableEt;
   let targetDtrPct = options.initialTargetDtrPct;
+  let modulatorPresets: ModulatorPresets = {
+    gas: [...options.initialModulatorPresets.gas],
+    airflow: [...options.initialModulatorPresets.airflow],
+    drum: [...options.initialModulatorPresets.drum],
+  };
+  let activeModPopoverChannel: ModulatorChannel | null = null;
+  let currentRoastState: RoastSnapshot['state'] = 'IDLE';
+  let latestModCount = 0;
   let latestNotes: RoastSnapshot['notes'] = [];
 
   // Cached active reference curve (populated from memory; zero per-second IndexedDB reads)
@@ -144,6 +165,7 @@ export function createLoggerView(
     currentPoint: null,
     projectionEndLabel: null,
     referenceEvents: [],
+    modulators: [],
     fillBackground: false,
   };
 
@@ -389,9 +411,144 @@ export function createLoggerView(
   canvasWrap.className = 'relative min-h-[280px] flex-1 lg:min-h-0';
 
   const canvas = document.createElement('canvas');
-  canvasWrap.append(canvas);
 
-  chartCol.append(canvasWrap);
+  // Compact Quick-Tap Modulator Pills (G / A / D) — visible only during ROASTING
+  const modPillBar = document.createElement('div');
+  modPillBar.className =
+    'hidden flex-wrap items-center justify-end gap-1.5 pb-1.5';
+
+  const modPillMeta: Record<
+    ModulatorChannel,
+    { short: string; label: string; idleCls: string; activeCls: string }
+  > = {
+    gas: {
+      short: 'G',
+      label: 'Gas',
+      idleCls:
+        'font-mono-tech cursor-pointer rounded-md border border-orange-500/50 bg-orange-500/15 px-2.5 py-1 text-[11px] font-bold text-orange-300 transition hover:bg-orange-500/25',
+      activeCls:
+        'font-mono-tech cursor-pointer rounded-md border border-orange-400 bg-orange-500 px-2.5 py-1 text-[11px] font-bold text-zinc-950',
+    },
+    airflow: {
+      short: 'A',
+      label: 'Airflow',
+      idleCls:
+        'font-mono-tech cursor-pointer rounded-md border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-bold text-cyan-300 transition hover:bg-cyan-500/25',
+      activeCls:
+        'font-mono-tech cursor-pointer rounded-md border border-cyan-400 bg-cyan-500 px-2.5 py-1 text-[11px] font-bold text-zinc-950',
+    },
+    drum: {
+      short: 'D',
+      label: 'Drum',
+      idleCls:
+        'font-mono-tech cursor-pointer rounded-md border border-violet-500/50 bg-violet-500/15 px-2.5 py-1 text-[11px] font-bold text-violet-300 transition hover:bg-violet-500/25',
+      activeCls:
+        'font-mono-tech cursor-pointer rounded-md border border-violet-400 bg-violet-500 px-2.5 py-1 text-[11px] font-bold text-zinc-950',
+    },
+  };
+
+  const modPillBtns = new Map<ModulatorChannel, HTMLButtonElement>();
+  const modPopover = document.createElement('div');
+  modPopover.className =
+    'theme-panel absolute bottom-2 right-2 z-20 hidden max-w-[calc(100%-1rem)] flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/60 p-2 shadow-lg';
+
+  const modPopoverTitle = document.createElement('span');
+  modPopoverTitle.className =
+    'font-mono-tech mr-1 text-[11px] font-bold uppercase tracking-wider text-amber-400';
+
+  const modPresetWrap = document.createElement('div');
+  modPresetWrap.className = 'flex flex-wrap items-center gap-1.5';
+
+  const modUndoBtn = document.createElement('button');
+  modUndoBtn.type = 'button';
+  modUndoBtn.className =
+    'font-mono-tech cursor-pointer rounded border border-zinc-600 bg-zinc-900 px-2 py-1 text-[11px] font-bold text-zinc-200 hover:border-amber-500/60 disabled:cursor-not-allowed disabled:opacity-40';
+  modUndoBtn.textContent = '↺ Undo';
+  modUndoBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    handlers.onUndoModulator();
+    closeModPopover();
+  });
+
+  const modCloseBtn = document.createElement('button');
+  modCloseBtn.type = 'button';
+  modCloseBtn.className =
+    'cursor-pointer rounded border border-zinc-600/70 px-1.5 py-0.5 text-xs font-bold theme-text-muted hover:text-white';
+  modCloseBtn.textContent = '×';
+  modCloseBtn.setAttribute('aria-label', 'Tutup panel modulator');
+  modCloseBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeModPopover();
+  });
+
+  modPopover.append(modPopoverTitle, modPresetWrap, modUndoBtn, modCloseBtn);
+
+  function syncModPillStyles(): void {
+    (['gas', 'airflow', 'drum'] as ModulatorChannel[]).forEach((ch) => {
+      const btn = modPillBtns.get(ch);
+      if (!btn) return;
+      btn.className =
+        activeModPopoverChannel === ch
+          ? modPillMeta[ch].activeCls
+          : modPillMeta[ch].idleCls;
+    });
+  }
+
+  function closeModPopover(): void {
+    activeModPopoverChannel = null;
+    modPopover.classList.add('hidden');
+    modPopover.classList.remove('flex');
+    syncModPillStyles();
+  }
+
+  function openModPopover(ch: ModulatorChannel): void {
+    if (currentRoastState !== 'ROASTING') {
+      closeModPopover();
+      return;
+    }
+    if (activeModPopoverChannel === ch) {
+      closeModPopover();
+      return;
+    }
+    activeModPopoverChannel = ch;
+    modPopoverTitle.textContent = modPillMeta[ch].label;
+    modPresetWrap.replaceChildren();
+    const values = modulatorPresets[ch];
+    for (const v of values) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className =
+        'font-mono-tech min-h-[38px] min-w-[44px] cursor-pointer rounded-md border border-zinc-500/60 bg-zinc-900/90 px-2.5 py-1 text-xs font-bold text-zinc-100 hover:border-amber-400 hover:bg-amber-500 hover:text-zinc-950';
+      btn.textContent = Number.isInteger(v) ? String(v) : v.toFixed(1);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        handlers.onLogModulator(ch, v);
+        closeModPopover();
+      });
+      modPresetWrap.append(btn);
+    }
+    modUndoBtn.disabled = latestModCount === 0;
+    modPopover.classList.remove('hidden');
+    modPopover.classList.add('flex');
+    syncModPillStyles();
+  }
+
+  (['gas', 'airflow', 'drum'] as ModulatorChannel[]).forEach((ch) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = modPillMeta[ch].idleCls;
+    btn.textContent = `${modPillMeta[ch].short} --`;
+    btn.title = `Catat perubahan ${modPillMeta[ch].label}`;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openModPopover(ch);
+    });
+    modPillBtns.set(ch, btn);
+    modPillBar.append(btn);
+  });
+
+  canvasWrap.append(canvas, modPopover);
+  chartCol.append(modPillBar, canvasWrap);
 
   // Right: Large Tabular Readouts Panel (25%)
   const sideCol = document.createElement('aside');
@@ -821,6 +978,51 @@ export function createLoggerView(
           hidden: true,
           parsing: false,
         },
+        {
+          label: 'Gas',
+          data: [] as Array<{ x: number; y: number }>,
+          yAxisID: 'yMod',
+          order: 7,
+          stepped: 'before',
+          borderColor: 'rgba(249, 115, 22, 0.72)',
+          backgroundColor: 'rgba(249, 115, 22, 0.72)',
+          borderWidth: 1.8,
+          pointRadius: 2,
+          pointHitRadius: 0,
+          pointHoverRadius: 0,
+          spanGaps: false,
+          parsing: false,
+        },
+        {
+          label: 'Airflow',
+          data: [] as Array<{ x: number; y: number }>,
+          yAxisID: 'yMod',
+          order: 8,
+          stepped: 'before',
+          borderColor: 'rgba(34, 211, 238, 0.72)',
+          backgroundColor: 'rgba(34, 211, 238, 0.72)',
+          borderWidth: 1.8,
+          pointRadius: 2,
+          pointHitRadius: 0,
+          pointHoverRadius: 0,
+          spanGaps: false,
+          parsing: false,
+        },
+        {
+          label: 'Drum',
+          data: [] as Array<{ x: number; y: number }>,
+          yAxisID: 'yMod',
+          order: 9,
+          stepped: 'before',
+          borderColor: 'rgba(167, 139, 250, 0.72)',
+          backgroundColor: 'rgba(167, 139, 250, 0.72)',
+          borderWidth: 1.8,
+          pointRadius: 2,
+          pointHitRadius: 0,
+          pointHoverRadius: 0,
+          spanGaps: false,
+          parsing: false,
+        },
       ],
     },
     options: {
@@ -843,12 +1045,20 @@ export function createLoggerView(
               family: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
               size: 11,
             },
-            filter: (item) => {
+            filter: (item, data) => {
               if (item.datasetIndex === 2 && !enableEt) {
                 return false;
               }
               if ((item.datasetIndex === 4 || item.datasetIndex === 5) && !activeRef) {
                 return false;
+              }
+              if (
+                item.datasetIndex !== undefined &&
+                item.datasetIndex >= 6 &&
+                item.datasetIndex <= 8
+              ) {
+                const ds = data.datasets[item.datasetIndex];
+                return Array.isArray(ds?.data) && ds.data.length > 0;
               }
               return true;
             },
@@ -859,7 +1069,10 @@ export function createLoggerView(
           filter: (item) =>
             item.datasetIndex !== 3 &&
             item.datasetIndex !== 4 &&
-            item.datasetIndex !== 5,
+            item.datasetIndex !== 5 &&
+            item.datasetIndex !== 6 &&
+            item.datasetIndex !== 7 &&
+            item.datasetIndex !== 8,
           titleFont: {
             family: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
           },
@@ -932,6 +1145,12 @@ export function createLoggerView(
             },
           },
         },
+        yMod: {
+          type: 'linear',
+          display: false,
+          min: 0,
+          max: 400,
+        },
       },
     },
     plugins: [createChartScopePlugin(scopeState)],
@@ -953,6 +1172,18 @@ export function createLoggerView(
     chart.data.datasets[5].borderColor = isDark
       ? 'rgba(245, 158, 11, 0.24)'
       : 'rgba(217, 119, 6, 0.24)';
+    chart.data.datasets[6].borderColor = isDark
+      ? 'rgba(249, 115, 22, 0.72)'
+      : 'rgba(234, 88, 12, 0.78)';
+    chart.data.datasets[6].backgroundColor = chart.data.datasets[6].borderColor;
+    chart.data.datasets[7].borderColor = isDark
+      ? 'rgba(34, 211, 238, 0.72)'
+      : 'rgba(8, 145, 178, 0.78)';
+    chart.data.datasets[7].backgroundColor = chart.data.datasets[7].borderColor;
+    chart.data.datasets[8].borderColor = isDark
+      ? 'rgba(167, 139, 250, 0.72)'
+      : 'rgba(124, 58, 237, 0.78)';
+    chart.data.datasets[8].backgroundColor = chart.data.datasets[8].borderColor;
 
     const legendLabels = chart.options.plugins?.legend?.labels;
     if (legendLabels) {
@@ -1009,6 +1240,19 @@ export function createLoggerView(
   function setTargetDtrPct(pct: number): void {
     targetDtrPct = pct;
     dtrTitle.textContent = `TARGET DTR ${pct}%`;
+  }
+
+  function setModulatorPresets(presets: ModulatorPresets): void {
+    modulatorPresets = {
+      gas: [...presets.gas],
+      airflow: [...presets.airflow],
+      drum: [...presets.drum],
+    };
+    if (activeModPopoverChannel) {
+      const ch = activeModPopoverChannel;
+      closeModPopover();
+      openModPopover(ch);
+    }
   }
 
   function setReferenceBatch(ref: BatchRecord | null): void {
@@ -1171,9 +1415,27 @@ export function createLoggerView(
 
   function setSnapshot(snapshot: RoastSnapshot): void {
     latestNotes = snapshot.notes;
+    currentRoastState = snapshot.state;
+    latestModCount = snapshot.modulators.length;
     if (noteDialog.open) {
       refreshNoteHistory();
     }
+
+    const isRoastingNow = snapshot.state === 'ROASTING';
+    modPillBar.classList.toggle('hidden', !isRoastingNow);
+    modPillBar.classList.toggle('flex', isRoastingNow);
+    if (!isRoastingNow && activeModPopoverChannel !== null) {
+      closeModPopover();
+    }
+    modUndoBtn.disabled = latestModCount === 0;
+    (['gas', 'airflow', 'drum'] as ModulatorChannel[]).forEach((ch) => {
+      const btn = modPillBtns.get(ch);
+      if (!btn) return;
+      const val = snapshot.currentModulators[ch];
+      const txt =
+        val === null ? '--' : Number.isInteger(val) ? String(val) : val.toFixed(1);
+      btn.textContent = `${modPillMeta[ch].short} ${txt}`;
+    });
 
     timerEl.textContent = formatClock(snapshot.elapsedSec);
 
@@ -1492,6 +1754,28 @@ export function createLoggerView(
     chart.data.datasets[2].data = etData;
     chart.data.datasets[3].data = projData;
 
+    const dropEv = snapshot.events.find((e) => e.type === 'DROP');
+    const modEndTimeSec = dropEv ? dropEv.timeSec : snapshot.elapsedSec;
+    const modSource = dropEv
+      ? snapshot.modulators.filter((m) => m.timeSec <= dropEv.timeSec)
+      : snapshot.modulators;
+
+    chart.data.datasets[6].data = buildModulatorStepSeries(
+      modSource,
+      'gas',
+      modEndTimeSec,
+    ).map((p) => ({ x: p.x / 60, y: p.y }));
+    chart.data.datasets[7].data = buildModulatorStepSeries(
+      modSource,
+      'airflow',
+      modEndTimeSec,
+    ).map((p) => ({ x: p.x / 60, y: p.y }));
+    chart.data.datasets[8].data = buildModulatorStepSeries(
+      modSource,
+      'drum',
+      modEndTimeSec,
+    ).map((p) => ({ x: p.x / 60, y: p.y }));
+
     scopeState.events = snapshot.events;
     scopeState.phases = snapshot.phases;
     scopeState.elapsedSec = snapshot.elapsedSec;
@@ -1499,6 +1783,7 @@ export function createLoggerView(
     scopeState.currentPoint =
       snapshot.bt !== null ? { timeSec: snapshot.elapsedSec, bt: snapshot.bt } : null;
     scopeState.projectionEndLabel = projectionEndLabel;
+    scopeState.modulators = modSource;
 
     chart.update('none');
   }
@@ -1522,6 +1807,15 @@ export function createLoggerView(
     if (e.target !== canvas && chart.getActiveElements().length > 0) {
       clearChartTooltip();
     }
+    const targetNode = e.target as Node | null;
+    if (
+      activeModPopoverChannel !== null &&
+      targetNode &&
+      !modPopover.contains(targetNode) &&
+      !modPillBar.contains(targetNode)
+    ) {
+      closeModPopover();
+    }
   });
 
   // Apply initial theme & ET visibility
@@ -1533,6 +1827,7 @@ export function createLoggerView(
     setSourceStatus,
     setEnableEt,
     setTargetDtrPct,
+    setModulatorPresets,
     setReferenceBatch,
     setSnapshot,
     showToast,

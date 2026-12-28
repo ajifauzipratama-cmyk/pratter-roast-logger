@@ -1,5 +1,10 @@
 import type { BatchMetadata } from './batchTypes.ts';
-import type { RoastPoint, RoastSummary } from './roastEngine.ts';
+import type {
+  ModulatorChannel,
+  ModulatorEvent,
+  RoastPoint,
+  RoastSummary,
+} from './roastEngine.ts';
 
 /**
  * Calculates weight loss percentage rounded to 1 decimal place.
@@ -340,3 +345,54 @@ export function computeReferenceDeviation(params: {
 
   return { deltaBtC, deltaTimeSec };
 }
+
+/**
+ * Builds a stepped series `{ x: timeSec, y: value }` for a single modulator channel,
+ * sorted stably by `timeSec`, and extends the last value horizontally to `endTimeSec`
+ * when `endTimeSec > last.x`. Returns `[]` if there are no valid events for the channel.
+ */
+export function buildModulatorStepSeries(
+  events: readonly ModulatorEvent[],
+  channel: ModulatorChannel,
+  endTimeSec: number,
+): Array<{ x: number; y: number }> {
+  if (!Array.isArray(events) || events.length === 0) {
+    return [];
+  }
+
+  const filtered: Array<{ x: number; y: number; idx: number }> = [];
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (!ev || ev.channel !== channel) {
+      continue;
+    }
+    if (
+      !Number.isFinite(ev.timeSec) ||
+      ev.timeSec < 0 ||
+      !Number.isFinite(ev.value) ||
+      ev.value < 0
+    ) {
+      continue;
+    }
+    filtered.push({ x: ev.timeSec, y: ev.value, idx: i });
+  }
+
+  if (filtered.length === 0) {
+    return [];
+  }
+
+  filtered.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.idx - b.idx));
+
+  const series: Array<{ x: number; y: number }> = filtered.map((p) => ({
+    x: p.x,
+    y: p.y,
+  }));
+
+  const last = series[series.length - 1];
+  if (Number.isFinite(endTimeSec) && endTimeSec > last.x) {
+    series.push({ x: endTimeSec, y: last.y });
+  }
+
+  return series;
+}
+

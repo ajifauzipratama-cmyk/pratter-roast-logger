@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  buildModulatorStepSeries,
   calculatePhaseAvgRor,
   calculatePhaseDurations,
   calculateWeightLossPct,
@@ -16,6 +17,7 @@ import {
   buildBatchJson,
   escapeCsvCell,
   formatMmSs,
+  parseBackupJson,
 } from '../src/core/exportFormatters.ts';
 
 let passed = 0;
@@ -29,7 +31,7 @@ function makeSampleBatch(overrides = {}) {
   const base = {
     id: 'batch_test_1',
     schemaVersion: 1,
-    appVersion: 'v0.5.0',
+    appVersion: 'v0.5.1',
     createdAtIso: '2026-12-26T08:30:00.000Z',
     updatedAtIso: '2026-12-26T08:45:00.000Z',
     sourceMode: 'LIVE',
@@ -45,7 +47,7 @@ function makeSampleBatch(overrides = {}) {
       cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
     },
     summary: {
-      version: 'v0.5.0',
+      version: 'v0.5.1',
       exportedAtIso: '2026-12-26T08:45:00.000Z',
       targetDtrPct: 18,
       rorWindowSec: 30,
@@ -158,7 +160,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   const b1 = makeSampleBatch();
   const singleParsed = JSON.parse(buildBatchJson(b1));
   assert.equal(singleParsed.schemaVersion, 1);
-  assert.equal(singleParsed.appVersion, 'v0.5.0');
+  assert.equal(singleParsed.appVersion, 'v0.5.1');
   assert.equal(singleParsed.meta.weightLossPct, 14.5);
   assert.equal(singleParsed.points.length, 4);
 
@@ -167,7 +169,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   );
   assert.equal(backupParsed.exportType, 'full_backup');
   assert.equal(backupParsed.schemaVersion, 1);
-  assert.equal(backupParsed.appVersion, 'v0.5.0');
+  assert.equal(backupParsed.appVersion, 'v0.5.1');
   assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
   assert.equal(backupParsed.batchCount, 1);
   assert.equal(backupParsed.batches[0].id, b1.id);
@@ -340,6 +342,85 @@ test('estimateReferenceTimeAtBt & computeReferenceDeviation ignore pre-TP drop, 
     refDropTimeSec: 170,
   });
   assert.deepEqual(slowerDev, { deltaBtC: -8.0, deltaTimeSec: 8 });
+});
+
+// v0.5.1 Modulator step series & Backup JSON restore parser tests
+test('buildModulatorStepSeries filters by channel, sorts stably, and extends horizontally to endTimeSec', () => {
+  const mods = [
+    { id: 'm1', channel: 'gas', value: 60, timeSec: 120, timestampMs: 120_000 },
+    { id: 'm2', channel: 'airflow', value: 50, timeSec: 60, timestampMs: 60_000 },
+    { id: 'm3', channel: 'gas', value: 80, timeSec: 0, timestampMs: 0 },
+    { id: 'm4', channel: 'gas', value: 40, timeSec: 300, timestampMs: 300_000 },
+  ];
+
+  assert.deepEqual(buildModulatorStepSeries(mods, 'gas', 600), [
+    { x: 0, y: 80 },
+    { x: 120, y: 60 },
+    { x: 300, y: 40 },
+    { x: 600, y: 40 },
+  ]);
+
+  assert.deepEqual(buildModulatorStepSeries(mods, 'airflow', 400), [
+    { x: 60, y: 50 },
+    { x: 400, y: 50 },
+  ]);
+
+  // Empty channel returns []
+  assert.deepEqual(buildModulatorStepSeries(mods, 'drum', 600), []);
+  // When endTimeSec <= last.x, do NOT append extra backward point
+  assert.deepEqual(buildModulatorStepSeries(mods, 'gas', 200), [
+    { x: 0, y: 80 },
+    { x: 120, y: 60 },
+    { x: 300, y: 40 },
+  ]);
+});
+
+test('parseBackupJson accepts full_backup wrapper, legacy v0.4.x, root arrays, deduplicates internal IDs, counts invalid entries, and rejects bad JSON', () => {
+  const v051Batch = makeSampleBatch({
+    id: 'b_v051',
+    modulators: [
+      { id: 'm1', channel: 'gas', value: 60, timeSec: 10, timestampMs: 10_000 },
+    ],
+  });
+  const legacyV04xBatch = {
+    id: 'b_legacy_04',
+    createdAtIso: '2026-12-20T05:00:00.000Z',
+    sourceMode: 'LIVE',
+    meta: { batchCode: '20261220-01', beanName: 'Legacy Bean' },
+    // Intentionally omit summary.phases & samples15s to verify safe normalization
+    summary: { events: [], durationSec: 500 },
+    points: [
+      { timeSec: 0, bt: 200, et: null, ror: null },
+      { timeSec: 500, bt: 208, et: null, ror: 5.5 },
+    ],
+  };
+
+  // Wrapper format with duplicate ID + 1 invalid object
+  const wrapper = JSON.stringify({
+    exportType: 'full_backup',
+    schemaVersion: 1,
+    batches: [v051Batch, { ...v051Batch }, legacyV04xBatch, { bad: true }],
+  });
+  const res1 = parseBackupJson(wrapper);
+  assert.equal(res1.totalInFile, 4);
+  assert.equal(res1.batches.length, 2);
+  assert.equal(res1.internalDuplicateCount, 1);
+  assert.equal(res1.invalidCount, 1);
+  assert.equal(res1.batches[0].modulators?.length, 1);
+  assert.equal(res1.batches[1].summary.phases.devPct, null);
+  assert.equal(res1.batches[1].summary.notes.length, 0);
+  assert.equal(res1.batches[1].meta.beanName, 'Legacy Bean');
+
+  // Root array format
+  const rootArr = JSON.stringify([v051Batch]);
+  const res2 = parseBackupJson(rootArr);
+  assert.equal(res2.batches.length, 1);
+  assert.equal(res2.internalDuplicateCount, 0);
+  assert.equal(res2.invalidCount, 0);
+
+  // Broken JSON / unknown structure must throw
+  assert.throws(() => parseBackupJson('{not valid json'));
+  assert.throws(() => parseBackupJson(JSON.stringify({ hello: 'world' })));
 });
 
 console.log(`\nAll ${passed} Exporter & BatchMath verification tests passed.`);

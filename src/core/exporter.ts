@@ -9,7 +9,10 @@ import {
   LinearScale,
   PointElement,
 } from 'chart.js';
-import { calculatePhaseDurations } from './batchMath.ts';
+import {
+  buildModulatorStepSeries,
+  calculatePhaseDurations,
+} from './batchMath.ts';
 import type { BatchRecord } from './batchTypes.ts';
 import { base64ToBytes } from './binary.ts';
 import { createChartScopePlugin } from '../ui/chartScopePlugin.ts';
@@ -266,6 +269,90 @@ export function renderBatchChartPngBase64(
     ),
   );
 
+  const dropEv = batch.summary.events.find((e) => e.type === 'DROP');
+  const modEndTimeSec = dropEv ? dropEv.timeSec : batch.summary.durationSec;
+  const rawMods = Array.isArray(batch.modulators)
+    ? dropEv
+      ? batch.modulators.filter((m) => m.timeSec <= dropEv.timeSec)
+      : batch.modulators
+    : [];
+  const hasModulators = rawMods.length > 0;
+  const gasSeries = hasModulators
+    ? buildModulatorStepSeries(rawMods, 'gas', modEndTimeSec)
+    : [];
+  const airSeries = hasModulators
+    ? buildModulatorStepSeries(rawMods, 'airflow', modEndTimeSec)
+    : [];
+  const drumSeries = hasModulators
+    ? buildModulatorStepSeries(rawMods, 'drum', modEndTimeSec)
+    : [];
+
+  const isDark = theme === 'dark';
+  const extraDatasets = hasModulators
+    ? [
+        ...(gasSeries.length > 0
+          ? [
+              {
+                label: 'Gas',
+                data: gasSeries.map((p) => ({ x: p.x / 60, y: p.y })),
+                yAxisID: 'yMod',
+                stepped: 'before' as const,
+                borderColor: isDark
+                  ? 'rgba(249, 115, 22, 0.72)'
+                  : 'rgba(234, 88, 12, 0.78)',
+                backgroundColor: isDark
+                  ? 'rgba(249, 115, 22, 0.72)'
+                  : 'rgba(234, 88, 12, 0.78)',
+                borderWidth: 2,
+                pointRadius: 2.5,
+                spanGaps: false,
+                parsing: false as const,
+              },
+            ]
+          : []),
+        ...(airSeries.length > 0
+          ? [
+              {
+                label: 'Airflow',
+                data: airSeries.map((p) => ({ x: p.x / 60, y: p.y })),
+                yAxisID: 'yMod',
+                stepped: 'before' as const,
+                borderColor: isDark
+                  ? 'rgba(34, 211, 238, 0.72)'
+                  : 'rgba(8, 145, 178, 0.78)',
+                backgroundColor: isDark
+                  ? 'rgba(34, 211, 238, 0.72)'
+                  : 'rgba(8, 145, 178, 0.78)',
+                borderWidth: 2,
+                pointRadius: 2.5,
+                spanGaps: false,
+                parsing: false as const,
+              },
+            ]
+          : []),
+        ...(drumSeries.length > 0
+          ? [
+              {
+                label: 'Drum',
+                data: drumSeries.map((p) => ({ x: p.x / 60, y: p.y })),
+                yAxisID: 'yMod',
+                stepped: 'before' as const,
+                borderColor: isDark
+                  ? 'rgba(167, 139, 250, 0.72)'
+                  : 'rgba(124, 58, 237, 0.78)',
+                backgroundColor: isDark
+                  ? 'rgba(167, 139, 250, 0.72)'
+                  : 'rgba(124, 58, 237, 0.78)',
+                borderWidth: 2,
+                pointRadius: 2.5,
+                spanGaps: false,
+                parsing: false as const,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
   const chart = new Chart(chartCanvas, {
     type: 'line',
     data: {
@@ -307,6 +394,7 @@ export function renderBatchChartPngBase64(
           hidden: !hasEtData,
           parsing: false,
         },
+        ...extraDatasets,
       ],
     },
     options: {
@@ -403,6 +491,16 @@ export function renderBatchChartPngBase64(
             font: { size: 13, weight: 'bold' },
           },
         },
+        ...(hasModulators
+          ? {
+              yMod: {
+                type: 'linear' as const,
+                display: false,
+                min: 0,
+                max: 400,
+              },
+            }
+          : {}),
       },
     },
     plugins: [
@@ -415,6 +513,7 @@ export function renderBatchChartPngBase64(
         isLiveRoasting: false,
         currentPoint: null,
         projectionEndLabel: null,
+        ...(hasModulators ? { modulators: rawMods } : {}),
         fillBackground: true,
       }),
     ],

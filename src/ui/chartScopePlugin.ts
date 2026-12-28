@@ -3,7 +3,11 @@ import {
   calculatePhaseAvgRor,
   calculatePhaseDurations,
 } from '../core/batchMath.ts';
-import type { PhaseMetrics, RoastEvent } from '../core/roastEngine.ts';
+import type {
+  ModulatorEvent,
+  PhaseMetrics,
+  RoastEvent,
+} from '../core/roastEngine.ts';
 
 export type ScopeChartTheme = 'dark' | 'light';
 export type ScopeChartMode = 'live' | 'export';
@@ -24,6 +28,7 @@ export interface ChartScopePluginState {
   currentPoint: { timeSec: number; bt: number } | null;
   projectionEndLabel: ScopeProjectionLabel | null;
   referenceEvents?: RoastEvent[];
+  modulators?: ModulatorEvent[];
   fillBackground?: boolean;
 }
 
@@ -583,6 +588,110 @@ export function createChartScopePlugin(
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(text, pillX, pillY + 0.5);
+        }
+      }
+
+      // 4. Optional mini modulator step-change labels (G60, A50, D40) on yMod scale
+      const yModScale = scales.yMod;
+      if (yModScale && Array.isArray(state.modulators) && state.modulators.length > 0) {
+        const isDark = state.theme === 'dark';
+        const modMeta: Record<
+          ModulatorEvent['channel'],
+          { prefix: string; color: string; defaultNudgeY: number }
+        > = {
+          gas: {
+            prefix: 'G',
+            color: isDark ? '#FDBA74' : '#EA580C',
+            defaultNudgeY: -9,
+          },
+          airflow: {
+            prefix: 'A',
+            color: isDark ? '#67E8F9' : '#0891B2',
+            defaultNudgeY: -9,
+          },
+          drum: {
+            prefix: 'D',
+            color: isDark ? '#C4B5FD' : '#7C3AED',
+            defaultNudgeY: -9,
+          },
+        };
+        const minDxPerChannel = 38;
+        const lastXByChannel: Record<ModulatorEvent['channel'], number> = {
+          gas: Number.NEGATIVE_INFINITY,
+          airflow: Number.NEGATIVE_INFINITY,
+          drum: Number.NEGATIVE_INFINITY,
+        };
+        const placedBoxes: Array<{ x: number; y: number }> = [];
+        const sortedMods = [...state.modulators].sort(
+          (a, b) => a.timeSec - b.timeSec,
+        );
+        const modEndLimit = dropEv ? dropEv.timeSec : Number.POSITIVE_INFINITY;
+
+        ctx.font = `700 ${isExport ? 11 : 9.5}px ${fontFamily}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        for (const m of sortedMods) {
+          if (
+            !Number.isFinite(m.timeSec) ||
+            !Number.isFinite(m.value) ||
+            m.timeSec > modEndLimit
+          ) {
+            continue;
+          }
+          const meta = modMeta[m.channel];
+          if (!meta) {
+            continue;
+          }
+          const mx = toX(m.timeSec);
+          if (mx < chartArea.left || mx > chartArea.right) {
+            continue;
+          }
+          // Per-channel >= 38px horizontal spacing guard so simultaneous Gas/Airflow changes stay visible
+          if (mx - lastXByChannel[m.channel] < minDxPerChannel) {
+            continue;
+          }
+          lastXByChannel[m.channel] = mx;
+
+          const baseY = yModScale.getPixelForValue(m.value);
+          let labelY = baseY + meta.defaultNudgeY;
+
+          // Subtle vertical nudge if another channel's label sits nearby at this X/Y
+          for (let tries = 0; tries < 3; tries += 1) {
+            const collides = placedBoxes.some(
+              (b) => Math.abs(b.x - mx) < 32 && Math.abs(b.y - labelY) < 12,
+            );
+            if (!collides) {
+              break;
+            }
+            labelY -= 12;
+          }
+
+          const valText = Number.isInteger(m.value)
+            ? String(m.value)
+            : m.value.toFixed(1);
+          const lbl = `${meta.prefix}${valText}`;
+          const halfW = ctx.measureText(lbl).width / 2 + 2;
+          const clampedX = Math.min(
+            chartArea.right - halfW,
+            Math.max(chartArea.left + halfW, mx),
+          );
+          const clampedY = Math.min(
+            chartArea.bottom - 7,
+            Math.max(chartArea.top + 8, labelY),
+          );
+
+          placedBoxes.push({ x: clampedX, y: clampedY });
+
+          // Soft pill backing for readability against curves
+          ctx.fillStyle = isDark
+            ? 'rgba(11, 13, 16, 0.72)'
+            : 'rgba(255, 255, 255, 0.80)';
+          const pw = halfW * 2;
+          ctx.fillRect(clampedX - halfW, clampedY - 6, pw, 12);
+
+          ctx.fillStyle = meta.color;
+          ctx.fillText(lbl, clampedX, clampedY);
         }
       }
 

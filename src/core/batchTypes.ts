@@ -1,13 +1,25 @@
 import type {
   ActiveBbpState,
   BbpSummary,
+  CurrentModulators,
+  ModulatorChannel,
+  ModulatorEvent,
+  ModulatorPresets,
   ReferenceBatchMeta,
   RoastEngineSnapshot,
   RoastPoint,
   RoastSummary,
 } from './roastEngine.ts';
 
-export type { ActiveBbpState, BbpSummary, ReferenceBatchMeta };
+export type {
+  ActiveBbpState,
+  BbpSummary,
+  CurrentModulators,
+  ModulatorChannel,
+  ModulatorEvent,
+  ModulatorPresets,
+  ReferenceBatchMeta,
+};
 
 export type RoastLevel =
   | ''
@@ -53,6 +65,7 @@ export interface BatchRecord {
   referenceBatchLabel?: string;
   referenceChargeTempC?: number | null;
   bbp?: BbpSummary;
+  modulators?: ModulatorEvent[];
 }
 
 export interface BatchListItem {

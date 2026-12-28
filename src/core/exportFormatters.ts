@@ -1,4 +1,11 @@
 import type { BatchRecord } from './batchTypes.ts';
+import type {
+  ModulatorChannel,
+  ModulatorEvent,
+  RoastEvent,
+  RoastEventSource,
+  RoastEventType,
+} from './roastEngine.ts';
 
 export function formatMmSs(totalSec: number): string {
   const safe = Math.max(0, Math.round(totalSec));
@@ -144,7 +151,7 @@ export function buildAllBatchesJson(
     {
       exportType: 'full_backup',
       schemaVersion: 1,
-      appVersion: 'v0.5.0',
+      appVersion: 'v0.5.1',
       exportedAtIso,
       batchCount: batches.length,
       batches,
@@ -152,4 +159,334 @@ export function buildAllBatchesJson(
     null,
     2,
   );
+}
+
+export interface ParsedBackupResult {
+  batches: BatchRecord[];
+  totalInFile: number;
+  invalidCount: number;
+  internalDuplicateCount: number;
+}
+
+function toOptFiniteNum(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const num = typeof val === 'number' ? val : Number(val);
+  return Number.isFinite(num) ? num : null;
+}
+
+function toSafeIso(val: unknown, fallback: string): string {
+  if (typeof val === 'string' && val.trim().length > 0) {
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed)) {
+      return val;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Parses and validates a Roast Studio backup JSON string (compatible with v0.4.x and v0.5.x).
+ * - Accepts `{ batches: [...] }` wrapper or root array `[...]`.
+ * - Deduplicates repeated `id` entries inside the same backup file.
+ * - Normalizes missing legacy fields safely so listBatchSummaries/History UI never crashes.
+ * - Throws clear Indonesian errors on broken JSON or unrecognized structure without touching IndexedDB.
+ */
+export function parseBackupJson(rawText: string): ParsedBackupResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('File bukan JSON yang valid atau rusak.');
+  }
+
+  let rawList: unknown[] | null = null;
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as Record<string, unknown>).batches)
+  ) {
+    rawList = (parsed as Record<string, unknown>).batches as unknown[];
+  }
+
+  if (!rawList) {
+    throw new Error('Struktur file backup Roast Studio tidak dikenali.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const seenIds = new Set<string>();
+  const batches: BatchRecord[] = [];
+  let invalidCount = 0;
+  let internalDuplicateCount = 0;
+
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') {
+      invalidCount += 1;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || rec.id.trim().length === 0) {
+      invalidCount += 1;
+      continue;
+    }
+    const id = rec.id.trim();
+
+    if (!Array.isArray(rec.points)) {
+      invalidCount += 1;
+      continue;
+    }
+
+    const points = rec.points
+      .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+      .map((p) => {
+        const timeSec = toOptFiniteNum(p.timeSec);
+        const bt = toOptFiniteNum(p.bt);
+        if (timeSec === null || bt === null) {
+          return null;
+        }
+        return {
+          timeSec,
+          bt,
+          et: toOptFiniteNum(p.et),
+          ror: toOptFiniteNum(p.ror),
+          ...(p.gapBefore === true ? { gapBefore: true } : {}),
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+
+    if (seenIds.has(id)) {
+      internalDuplicateCount += 1;
+      continue;
+    }
+    seenIds.add(id);
+
+    const createdAtIso = toSafeIso(rec.createdAtIso, nowIso);
+    const updatedAtIso = toSafeIso(rec.updatedAtIso, createdAtIso);
+    const rawMeta =
+      rec.meta && typeof rec.meta === 'object'
+        ? (rec.meta as Record<string, unknown>)
+        : {};
+    const rawSummary =
+      rec.summary && typeof rec.summary === 'object'
+        ? (rec.summary as Record<string, unknown>)
+        : {};
+    const rawPhases =
+      rawSummary.phases && typeof rawSummary.phases === 'object'
+        ? (rawSummary.phases as Record<string, unknown>)
+        : {};
+
+    const validRoastLevels = [
+      '',
+      'Light',
+      'Light-Medium',
+      'Medium',
+      'Medium-Dark',
+      'Dark',
+    ];
+    const roastLevel =
+      typeof rawMeta.roastLevel === 'string' &&
+      validRoastLevels.includes(rawMeta.roastLevel)
+        ? (rawMeta.roastLevel as BatchRecord['meta']['roastLevel'])
+        : '';
+
+    const events: RoastEvent[] = Array.isArray(rawSummary.events)
+      ? rawSummary.events
+          .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+          .map((e): RoastEvent | null => {
+            const type = e.type;
+            const timeSec = toOptFiniteNum(e.timeSec);
+            const bt = toOptFiniteNum(e.bt);
+            if (
+              (type !== 'CHARGE' &&
+                type !== 'TP' &&
+                type !== 'DRY_END' &&
+                type !== 'FC_START' &&
+                type !== 'DROP') ||
+              timeSec === null ||
+              bt === null
+            ) {
+              return null;
+            }
+            const ev: RoastEvent = {
+              type: type as RoastEventType,
+              label: typeof e.label === 'string' && e.label ? e.label : type,
+              timeSec,
+              bt,
+              et: toOptFiniteNum(e.et),
+            };
+            if (e.source === 'manual' || e.source === 'auto') {
+              ev.source = e.source as RoastEventSource;
+            }
+            if (typeof e.auto === 'boolean') {
+              ev.auto = e.auto;
+            }
+            return ev;
+          })
+          .filter((e): e is RoastEvent => e !== null)
+      : [];
+
+    const notes = Array.isArray(rawSummary.notes)
+      ? rawSummary.notes
+          .filter((n): n is Record<string, unknown> => Boolean(n && typeof n === 'object'))
+          .map((n, idx) => ({
+            id: typeof n.id === 'string' && n.id ? n.id : `note-${idx + 1}`,
+            timeSec: toOptFiniteNum(n.timeSec) ?? 0,
+            bt: toOptFiniteNum(n.bt) ?? 0,
+            text: typeof n.text === 'string' ? n.text : '',
+          }))
+      : [];
+
+    const lastPtSec = points.length > 0 ? points[points.length - 1].timeSec : 0;
+    const durationSec = toOptFiniteNum(rawSummary.durationSec) ?? lastPtSec;
+    const rorWindowSec = rawSummary.rorWindowSec === 60 ? 60 : 30;
+
+    const normalized: BatchRecord = {
+      id,
+      schemaVersion: 1,
+      appVersion:
+        typeof rec.appVersion === 'string' && rec.appVersion
+          ? rec.appVersion
+          : 'v0.4.x',
+      createdAtIso,
+      updatedAtIso,
+      sourceMode: rec.sourceMode === 'MOCK' ? 'MOCK' : 'LIVE',
+      meta: {
+        batchCode:
+          typeof rawMeta.batchCode === 'string' && rawMeta.batchCode.trim()
+            ? rawMeta.batchCode.trim()
+            : id,
+        beanName: typeof rawMeta.beanName === 'string' ? rawMeta.beanName : '',
+        originProcess:
+          typeof rawMeta.originProcess === 'string' ? rawMeta.originProcess : '',
+        machineProfile:
+          typeof rawMeta.machineProfile === 'string'
+            ? rawMeta.machineProfile
+            : '',
+        greenWeightG: toOptFiniteNum(rawMeta.greenWeightG),
+        roastedWeightG: toOptFiniteNum(rawMeta.roastedWeightG),
+        weightLossPct: toOptFiniteNum(rawMeta.weightLossPct),
+        roastLevel,
+        rating: toOptFiniteNum(rawMeta.rating),
+        cuppingNotes:
+          typeof rawMeta.cuppingNotes === 'string' ? rawMeta.cuppingNotes : '',
+      },
+      summary: {
+        version:
+          typeof rawSummary.version === 'string' && rawSummary.version
+            ? rawSummary.version
+            : 'v0.4.x',
+        exportedAtIso: toSafeIso(rawSummary.exportedAtIso, updatedAtIso),
+        targetDtrPct: toOptFiniteNum(rawSummary.targetDtrPct) ?? 18,
+        rorWindowSec,
+        enableEt: Boolean(rawSummary.enableEt),
+        durationSec,
+        events,
+        phases: {
+          drySec: toOptFiniteNum(rawPhases.drySec),
+          midSec: toOptFiniteNum(rawPhases.midSec),
+          devSec: toOptFiniteNum(rawPhases.devSec),
+          dryPct: toOptFiniteNum(rawPhases.dryPct),
+          midPct: toOptFiniteNum(rawPhases.midPct),
+          devPct: toOptFiniteNum(rawPhases.devPct),
+        },
+        notes,
+        samples15s: Array.isArray(rawSummary.samples15s)
+          ? (rawSummary.samples15s as BatchRecord['summary']['samples15s'])
+          : [],
+      },
+      points,
+    };
+
+    const refId =
+      typeof rec.referenceBatchId === 'string'
+        ? rec.referenceBatchId
+        : typeof rawSummary.referenceBatchId === 'string'
+          ? rawSummary.referenceBatchId
+          : undefined;
+    const refLabel =
+      typeof rec.referenceBatchLabel === 'string'
+        ? rec.referenceBatchLabel
+        : typeof rawSummary.referenceBatchLabel === 'string'
+          ? rawSummary.referenceBatchLabel
+          : undefined;
+    const refChg =
+      rec.referenceChargeTempC !== undefined
+        ? toOptFiniteNum(rec.referenceChargeTempC)
+        : rawSummary.referenceChargeTempC !== undefined
+          ? toOptFiniteNum(rawSummary.referenceChargeTempC)
+          : undefined;
+
+    if (refId) {
+      normalized.referenceBatchId = refId;
+      normalized.summary.referenceBatchId = refId;
+    }
+    if (refLabel) {
+      normalized.referenceBatchLabel = refLabel;
+      normalized.summary.referenceBatchLabel = refLabel;
+    }
+    if (refChg !== undefined) {
+      normalized.referenceChargeTempC = refChg;
+      normalized.summary.referenceChargeTempC = refChg;
+    }
+
+    const rawBbp =
+      rec.bbp && typeof rec.bbp === 'object'
+        ? (rec.bbp as Record<string, unknown>)
+        : rawSummary.bbp && typeof rawSummary.bbp === 'object'
+          ? (rawSummary.bbp as Record<string, unknown>)
+          : null;
+    if (rawBbp) {
+      const bbpDur = toOptFiniteNum(rawBbp.durationSec);
+      if (bbpDur !== null && bbpDur >= 0) {
+        const bbpObj = {
+          durationSec: bbpDur,
+          startTempC: toOptFiniteNum(rawBbp.startTempC),
+          minTempC: toOptFiniteNum(rawBbp.minTempC),
+          minTempAtSec: toOptFiniteNum(rawBbp.minTempAtSec),
+          recoverySec: toOptFiniteNum(rawBbp.recoverySec),
+          chargeTempC: toOptFiniteNum(rawBbp.chargeTempC),
+        };
+        normalized.bbp = bbpObj;
+        normalized.summary.bbp = { ...bbpObj };
+      }
+    }
+
+    if (Array.isArray(rec.modulators)) {
+      const mods: ModulatorEvent[] = rec.modulators
+        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+        .map((m, idx): ModulatorEvent | null => {
+          const ch = m.channel;
+          const val = toOptFiniteNum(m.value);
+          const timeSec = toOptFiniteNum(m.timeSec);
+          if (
+            (ch !== 'gas' && ch !== 'airflow' && ch !== 'drum') ||
+            val === null ||
+            timeSec === null
+          ) {
+            return null;
+          }
+          return {
+            id: typeof m.id === 'string' && m.id ? m.id : `mod-${idx + 1}`,
+            channel: ch as ModulatorChannel,
+            value: val,
+            timeSec,
+            timestampMs: toOptFiniteNum(m.timestampMs) ?? 0,
+          };
+        })
+        .filter((m): m is ModulatorEvent => m !== null);
+      if (mods.length > 0) {
+        normalized.modulators = mods;
+      }
+    }
+
+    batches.push(normalized);
+  }
+
+  return {
+    batches,
+    totalInFile: rawList.length,
+    invalidCount,
+    internalDuplicateCount,
+  };
 }

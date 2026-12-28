@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.5.0');
+  assert.equal(parsed.version, 'v0.5.1');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);
@@ -1012,6 +1012,84 @@ test('BBP clears on DROP undo, clearBbp(), and auto-expires after 2700s (45 min)
   assert.equal(withinLimit.activeBbp?.durationSec, 2700);
   const expired = engine.syncWallClock(t0 + 1_100_000 + 2701_000);
   assert.equal(expired.activeBbp, null, 'BBP must auto-expire past 45 minutes');
+});
+
+// 24. v0.5.1 Modulators: ROASTING only, anti-consecutive-duplicate per channel, undoLastModulator, snapshot export/restore, resetForNewRoast
+test('logModulator enforces ROASTING guard, ignores consecutive duplicates per channel, undoes cleanly without touching roast events, persists in snapshot, and clears on resetForNewRoast', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: false,
+    autoEndDelaySec: 0,
+  });
+  const t0 = 1_700_000_000_000;
+
+  // Ignored while IDLE
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  assert.equal(engine.logModulator('gas', 60), null);
+
+  // Start roast
+  engine.markCharge();
+  const m1 = engine.logModulator('gas', 60);
+  assert.ok(m1);
+  assert.equal(m1.channel, 'gas');
+  assert.equal(m1.value, 60);
+  assert.equal(m1.timeSec, 0);
+
+  // Consecutive duplicate on same channel is ignored
+  assert.equal(engine.logModulator('gas', 60), null);
+
+  // Different channel at same time is recorded
+  const m2 = engine.logModulator('airflow', 50);
+  assert.ok(m2);
+  assert.equal(m2.channel, 'airflow');
+  assert.equal(m2.value, 50);
+
+  // Advance clock & log gas change (value 60 -> 40)
+  engine.pushReading({ bt: 150, et: null, timestampMs: t0 + 120_000 });
+  engine.markDryEnd();
+  const m3 = engine.logModulator('gas', 40);
+  assert.ok(m3);
+  assert.equal(m3.timeSec, 120);
+
+  // Snapshot export/restore keeps modulators and modSeq intact
+  const snapExport = JSON.parse(JSON.stringify(engine.exportSnapshot()));
+  assert.equal(snapExport.modulators.length, 3);
+  const restored = new RoastEngine();
+  const restoredSnap = restored.restoreSnapshot(snapExport);
+  assert.equal(restoredSnap.modulators.length, 3);
+  assert.deepEqual(restoredSnap.currentModulators, {
+    gas: 40,
+    airflow: 50,
+    drum: null,
+  });
+
+  // Subsequent modulator after restore gets unique non-colliding ID
+  const m4 = restored.logModulator('drum', 50);
+  assert.ok(m4);
+  assert.notEqual(m4.id, m3.id);
+
+  // undoLastModulator removes ONLY last modulator and leaves DRY_END / CHARGE intact
+  const undone = restored.undoLastModulator();
+  assert.equal(undone?.id, m4.id);
+  assert.equal(restored.getModulators().length, 3);
+  assert.ok(restored.getSnapshot().events.find((e) => e.type === 'DRY_END'));
+  assert.ok(restored.getSnapshot().events.find((e) => e.type === 'CHARGE'));
+
+  // Disconnected wall-clock override works when nowMs is provided
+  const m5 = restored.logModulator('gas', 20, t0 + 145_000);
+  assert.ok(m5);
+  assert.equal(m5.timeSec, 145);
+
+  // Finish and resetForNewRoast clears modulators
+  restored.markDrop(t0 + 150_000);
+  assert.equal(restored.logModulator('gas', 0), null, 'Ignored when FINISHED');
+  restored.resetForNewRoast();
+  assert.equal(restored.getModulators().length, 0);
+  assert.deepEqual(restored.getCurrentModulators(), {
+    gas: null,
+    airflow: null,
+    drum: null,
+  });
 });
 
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);

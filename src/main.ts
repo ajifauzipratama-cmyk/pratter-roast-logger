@@ -25,6 +25,10 @@ import {
   renderBatchChartPngBase64,
 } from './core/exporter.ts';
 import {
+  parseBackupJson,
+  type ParsedBackupResult,
+} from './core/exportFormatters.ts';
+import {
   MODBUS_PRESETS,
   getPresetConfig,
   loadConfig,
@@ -34,6 +38,7 @@ import {
 } from './core/profiles.ts';
 import {
   RoastEngine,
+  type ModulatorChannel,
   type RoastEngineOptions,
 } from './core/roastEngine.ts';
 import {
@@ -54,6 +59,7 @@ import {
   type ConnectionState,
   type TemperatureReading,
 } from './hardware/serial.ts';
+import { createCompareModal } from './ui/compareModal.ts';
 import { createDiagnosticView } from './ui/diagnosticView.ts';
 import { createHistoryView } from './ui/historyView.ts';
 import {
@@ -64,7 +70,7 @@ import {
 import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.5.0';
+const APP_VERSION = 'v0.5.1';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
 const ACTIVE_REF_STORAGE_KEY = 'roast_studio_active_ref_id';
 const ACTIVE_BBP_STORAGE_KEY = 'roast_studio_active_bbp.v1';
@@ -436,6 +442,7 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
     const iso = now.toISOString();
     const id = `batch_${now.getTime()}_${Math.random().toString(36).slice(2, 8)}`;
     const summary = roastEngine.getRoastSummary();
+    const modulators = roastEngine.getModulators();
     const record: BatchRecord = {
       id,
       schemaVersion: 1,
@@ -454,6 +461,7 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
           }
         : {}),
       ...(summary.bbp ? { bbp: { ...summary.bbp } } : {}),
+      ...(modulators.length > 0 ? { modulators } : {}),
     };
 
     await saveBatch(record);
@@ -663,6 +671,7 @@ async function applyConfigUpdate(nextConfig: ModbusConfig): Promise<void> {
   diagView.setConfig(currentConfig);
   loggerView.setEnableEt(currentConfig.enableEt);
   loggerView.setTargetDtrPct(currentConfig.targetDtrPct);
+  loggerView.setModulatorPresets(currentConfig.modulatorPresets);
   audioAlert.setEnabled(currentConfig.audioAlertEnabled);
   roastEngine.updateOptions(extractEngineOptions(currentConfig));
   mockSerial.updateConfig(currentConfig);
@@ -670,6 +679,8 @@ async function applyConfigUpdate(nextConfig: ModbusConfig): Promise<void> {
   syncSourceStatus();
   await serialClient.updateConfig(currentConfig);
 }
+
+const compareModal = createCompareModal();
 
 const settingsModal = createSettingsModal({
   onSave(nextConfig) {
@@ -750,6 +761,116 @@ const reportModal = createReportModal({
   },
 });
 
+function showRestoreConfirmDialog(params: {
+  parsed: ParsedBackupResult;
+  newBatches: BatchRecord[];
+  duplicateCount: number;
+  filename: string;
+}): void {
+  const { parsed, newBatches, duplicateCount, filename } = params;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'industrial-dialog';
+  dialog.style.width = 'min(92vw, 28rem)';
+  dialog.style.backgroundColor = '#14171d';
+  dialog.style.color = '#f4f4f5';
+
+  const body = document.createElement('div');
+  body.className = 'space-y-4 p-5';
+
+  const heading = document.createElement('h2');
+  heading.className = 'text-base font-bold text-cyan-300';
+  heading.textContent = 'Konfirmasi Restore (JSON)';
+
+  const desc = document.createElement('p');
+  desc.className = 'text-sm text-zinc-300';
+  desc.textContent = `File: ${filename} (mode gabung / merge aman — batch yang sudah ada tidak ditimpa).`;
+
+  const statsBox = document.createElement('div');
+  statsBox.className =
+    'font-mono-tech space-y-1 rounded-md border border-zinc-700 bg-[#0d1117] p-3 text-xs text-zinc-200';
+  const lines = [
+    `Ditemukan di file : ${parsed.totalInFile} entri`,
+    `Baru (akan impor) : ${newBatches.length} batch`,
+    `Duplikat (lewati) : ${duplicateCount} batch`,
+  ];
+  if (parsed.invalidCount > 0) {
+    lines.push(`Data tidak valid  : ${parsed.invalidCount} entri (dilewati)`);
+  }
+  for (const line of lines) {
+    const row = document.createElement('div');
+    row.textContent = line;
+    statsBox.append(row);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'flex justify-end gap-2';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className =
+    'cursor-pointer rounded-md border border-zinc-600 bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-zinc-200 hover:border-zinc-400';
+  cancelBtn.textContent = 'Batal';
+  cancelBtn.addEventListener('click', () => {
+    dialog.close();
+    dialog.remove();
+  });
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className =
+    'cursor-pointer rounded-md bg-cyan-500 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-cyan-400';
+  confirmBtn.textContent = `Impor ${newBatches.length} Batch`;
+  confirmBtn.addEventListener('click', () => {
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    void (async () => {
+      let savedCount = 0;
+      try {
+        for (const rec of newBatches) {
+          await saveBatch(rec);
+          savedCount += 1;
+        }
+        dialog.close();
+        dialog.remove();
+        await refreshHistoryView();
+        await refreshBaselineDeFromHistory();
+        await revalidateActiveReference();
+        historyView.showMessage(
+          `Restore selesai: ${savedCount} batch baru ditambahkan (${duplicateCount} duplikat dilewati).`,
+          'info',
+        );
+        diagView.appendSystemLog(
+          `Restore JSON sukses: ${savedCount} baru, ${duplicateCount} duplikat dilewati.`,
+          'SYS',
+        );
+      } catch (err) {
+        const info = getErrorInfo(err);
+        dialog.close();
+        dialog.remove();
+        await refreshHistoryView();
+        historyView.showMessage(
+          `Restore terhenti setelah ${savedCount} batch tersimpan: ${info.message}`,
+          'error',
+        );
+        diagView.appendSystemLog(`ERROR restore JSON: ${info.message}`, 'ERR');
+      }
+    })();
+  });
+
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog && !confirmBtn.disabled) {
+      dialog.close();
+      dialog.remove();
+    }
+  });
+
+  actions.append(cancelBtn, confirmBtn);
+  body.append(heading, desc, statsBox, actions);
+  dialog.append(body);
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 const historyView = createHistoryView(historyContainer, {
   onBackToLogger() {
     showScreen('logger');
@@ -825,6 +946,78 @@ const historyView = createHistoryView(historyContainer, {
       }
     })();
   },
+  onRestoreBackupFile(file: File) {
+    void (async () => {
+      try {
+        const rawText = await file.text();
+        const parsed = parseBackupJson(rawText);
+        if (parsed.batches.length === 0) {
+          historyView.showMessage(
+            'Tidak ada data batch valid di dalam file backup.',
+            'error',
+          );
+          return;
+        }
+
+        const existing = await listBatchSummaries();
+        const existingIds = new Set(existing.map((b) => b.id));
+        const newBatches: BatchRecord[] = [];
+        let duplicateCount = parsed.internalDuplicateCount;
+
+        for (const rec of parsed.batches) {
+          if (existingIds.has(rec.id)) {
+            duplicateCount += 1;
+          } else {
+            newBatches.push(rec);
+          }
+        }
+
+        // If zero new batches, show info message WITHOUT writing to IndexedDB.
+        if (newBatches.length === 0) {
+          historyView.showMessage(
+            `Tidak ada batch baru untuk diimpor (${duplicateCount} duplikat sudah ada di perangkat).`,
+            'info',
+          );
+          return;
+        }
+
+        showRestoreConfirmDialog({
+          parsed,
+          newBatches,
+          duplicateCount,
+          filename: file.name,
+        });
+      } catch (err) {
+        const info = getErrorInfo(err);
+        historyView.showMessage(`Restore gagal: ${info.message}`, 'error');
+      }
+    })();
+  },
+  onCompareBatches(ids: string[]) {
+    void (async () => {
+      try {
+        const targetIds = ids.slice(0, 3);
+        const loaded: BatchRecord[] = [];
+        for (const id of targetIds) {
+          const rec = await getBatch(id);
+          if (rec) {
+            loaded.push(rec);
+          }
+        }
+        if (loaded.length < 2) {
+          historyView.showMessage(
+            'Minimal 2 batch valid diperlukan untuk perbandingan.',
+            'error',
+          );
+          return;
+        }
+        compareModal.open(loaded, currentTheme);
+      } catch (err) {
+        const info = getErrorInfo(err);
+        historyView.showMessage(`Gagal membuka perbandingan: ${info.message}`, 'error');
+      }
+    })();
+  },
 });
 
 function switchSourceMode(): void {
@@ -869,6 +1062,7 @@ const loggerView = createLoggerView(loggerContainer, {
   initialTheme: currentTheme,
   initialEnableEt: currentConfig.enableEt,
   initialTargetDtrPct: currentConfig.targetDtrPct,
+  initialModulatorPresets: currentConfig.modulatorPresets,
   handlers: {
     onToggleSource: switchSourceMode,
     onSelectMockSpeed(speed: MockSpeed) {
@@ -895,6 +1089,7 @@ const loggerView = createLoggerView(loggerContainer, {
       currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
       saveTheme(currentTheme);
       loggerView.setTheme(currentTheme);
+      compareModal.setTheme(currentTheme);
     },
     onOpenSettings() {
       audioAlert.unlock();
@@ -949,6 +1144,39 @@ const loggerView = createLoggerView(loggerContainer, {
       syncPersistedBbp(true);
       loggerView.setSnapshot(roastEngine.getSnapshot());
       loggerView.showToast('Timer BBP direset.', 'info');
+    },
+    onLogModulator(channel: ModulatorChannel, value: number) {
+      // Keep MOCK 5x/10x clock strictly tied to elapsedSec; pass wall-clock nowMs only when LIVE is disconnected/stale.
+      const liveDisconnected =
+        sourceMode === 'LIVE' && Date.now() - lastLiveReadingWallMs >= 1200;
+      const ev = roastEngine.logModulator(
+        channel,
+        value,
+        liveDisconnected ? Date.now() : undefined,
+      );
+      if (!ev) {
+        return;
+      }
+      const chLabel =
+        channel === 'gas' ? 'Gas' : channel === 'airflow' ? 'Airflow' : 'Drum';
+      loggerView.setSnapshot(roastEngine.getSnapshot());
+      loggerView.showToast(`${chLabel} diset ke ${ev.value}`, 'info');
+      void persistDraft(true);
+    },
+    onUndoModulator() {
+      const undone = roastEngine.undoLastModulator();
+      if (!undone) {
+        return;
+      }
+      const chLabel =
+        undone.channel === 'gas'
+          ? 'Gas'
+          : undone.channel === 'airflow'
+            ? 'Airflow'
+            : 'Drum';
+      loggerView.setSnapshot(roastEngine.getSnapshot());
+      loggerView.showToast(`Undo ${chLabel} ${undone.value}`, 'warn');
+      void persistDraft(true);
     },
     onPrimaryAction() {
       audioAlert.unlock();

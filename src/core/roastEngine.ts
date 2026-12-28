@@ -123,6 +123,28 @@ export interface ActiveBbpState {
   recoverySec: number | null;
 }
 
+export type ModulatorChannel = 'gas' | 'airflow' | 'drum';
+
+export interface ModulatorEvent {
+  id: string;
+  channel: ModulatorChannel;
+  value: number;
+  timeSec: number;
+  timestampMs: number;
+}
+
+export interface ModulatorPresets {
+  gas: number[];
+  airflow: number[];
+  drum: number[];
+}
+
+export interface CurrentModulators {
+  gas: number | null;
+  airflow: number | null;
+  drum: number | null;
+}
+
 export interface ReferenceBatchMeta {
   referenceBatchId: string;
   referenceBatchLabel: string;
@@ -165,6 +187,8 @@ export interface RoastSnapshot {
   coolingRemainingSec: number | null;
   activeBbp: ActiveBbpState | null;
   lockedBbp: BbpSummary | null;
+  modulators: ModulatorEvent[];
+  currentModulators: CurrentModulators;
 }
 
 export interface RoastSummary {
@@ -215,6 +239,8 @@ export interface RoastEngineSnapshot {
   recoveryGraceUntilTimeSec?: number | null;
   lockedBbp?: BbpSummary | null;
   referenceMeta?: ReferenceBatchMeta | null;
+  modulators?: ModulatorEvent[];
+  modSeq?: number;
   options: RoastEngineOptions;
 }
 
@@ -274,7 +300,9 @@ export class RoastEngine {
   private rawRorHistory: Array<{ timeSec: number; value: number }> = [];
   private events: RoastEvent[] = [];
   private notes: RoastNote[] = [];
+  private modulators: ModulatorEvent[] = [];
   private noteSeq = 1;
+  private modSeq = 1;
   private autoEventSeq = 1;
 
   // Anti-retrigger guard after UNDO
@@ -818,6 +846,8 @@ export class RoastEngine {
     this.points = [];
     this.rawRorHistory = [];
     this.notes = [];
+    this.modulators = [];
+    this.modSeq = 1;
     this.resetTpTracker();
     this.resetPostFcTrackers();
     this.postGapStartTimeSec = null;
@@ -1127,6 +1157,8 @@ export class RoastEngine {
       },
     ];
     this.notes = [];
+    this.modulators = [];
+    this.modSeq = 1;
     this.resetTpTracker();
     this.resetPostFcTrackers();
     this.postGapStartTimeSec = null;
@@ -1262,6 +1294,8 @@ export class RoastEngine {
     this.rawRorHistory = [];
     this.events = [];
     this.notes = [];
+    this.modulators = [];
+    this.modSeq = 1;
     this.fcReminderActive = false;
     this.suppressedAutoEvents.clear();
     this.resetTpTracker();
@@ -1277,6 +1311,79 @@ export class RoastEngine {
     const preservedBbp = this.activeBbp;
     this.stopRoast();
     this.activeBbp = preservedBbp;
+  }
+
+  /**
+   * Logs a quick-tap modulator change (Gas / Airflow / Drum) during ROASTING.
+   * - Uses `elapsedSec` consistent with session clock (MOCK 1x/5x/10x safe).
+   * - Pass `nowMs` only when LIVE USB is disconnected so wall-clock delta is respected.
+   * - Ignores consecutive duplicate values on the same channel.
+   */
+  logModulator(
+    channel: ModulatorChannel,
+    value: number,
+    nowMs?: number,
+  ): ModulatorEvent | null {
+    if (this.state !== 'ROASTING' || !Number.isFinite(value)) {
+      return null;
+    }
+    const clampedVal = clamp(round1(value), 0, 100);
+
+    // Anti-consecutive-duplicate check on same channel
+    for (let i = this.modulators.length - 1; i >= 0; i -= 1) {
+      if (this.modulators[i].channel === channel) {
+        if (this.modulators[i].value === clampedVal) {
+          return null;
+        }
+        break;
+      }
+    }
+
+    let timeSec = this.elapsedSec;
+    let timestampMs = this.lastTimestampMs ?? Date.now();
+    if (nowMs !== undefined && Number.isFinite(nowMs) && this.chargeTimestampMs !== null) {
+      timeSec = Math.max(this.elapsedSec, (nowMs - this.chargeTimestampMs) / 1000);
+      this.elapsedSec = timeSec;
+      timestampMs = nowMs;
+    }
+
+    const ev: ModulatorEvent = {
+      id: `mod-${this.modSeq++}`,
+      channel,
+      value: clampedVal,
+      timeSec: round1(timeSec),
+      timestampMs,
+    };
+    this.modulators.push(ev);
+    return ev;
+  }
+
+  /**
+   * Undoes the most recent modulator event only, without affecting main roast events.
+   */
+  undoLastModulator(): ModulatorEvent | null {
+    if (this.modulators.length === 0) {
+      return null;
+    }
+    return this.modulators.pop() ?? null;
+  }
+
+  getModulators(): ModulatorEvent[] {
+    return this.modulators.map((m) => ({ ...m }));
+  }
+
+  getCurrentModulators(): CurrentModulators {
+    const out: CurrentModulators = { gas: null, airflow: null, drum: null };
+    for (let i = this.modulators.length - 1; i >= 0; i -= 1) {
+      const m = this.modulators[i];
+      if (out[m.channel] === null) {
+        out[m.channel] = m.value;
+        if (out.gas !== null && out.airflow !== null && out.drum !== null) {
+          break;
+        }
+      }
+    }
+    return out;
   }
 
   addNote(text: string): RoastNote | null {
@@ -1337,6 +1444,8 @@ export class RoastEngine {
         this.points = [];
         this.rawRorHistory = [];
         this.events = [];
+        this.modulators = [];
+        this.modSeq = 1;
         this.fcReminderActive = false;
         this.resetTpTracker();
         this.resetPostFcTrackers();
@@ -1742,6 +1851,8 @@ export class RoastEngine {
       coolingRemainingSec: this.getCoolingRemainingSec(),
       activeBbp: this.getActiveBbpState(),
       lockedBbp: this.lockedBbp ? { ...this.lockedBbp } : null,
+      modulators: this.getModulators(),
+      currentModulators: this.getCurrentModulators(),
     };
   }
 
@@ -1781,6 +1892,8 @@ export class RoastEngine {
       recoveryGraceUntilTimeSec: this.recoveryGraceUntilTimeSec,
       lockedBbp: this.lockedBbp ? { ...this.lockedBbp } : null,
       referenceMeta: this.batchReferenceMeta ? { ...this.batchReferenceMeta } : null,
+      modulators: this.getModulators(),
+      modSeq: this.modSeq,
       options: { ...this.options },
     };
   }
@@ -1811,7 +1924,11 @@ export class RoastEngine {
     this.notes = Array.isArray(snap.notes)
       ? snap.notes.map((n) => ({ ...n }))
       : [];
+    this.modulators = Array.isArray(snap.modulators)
+      ? snap.modulators.map((m) => ({ ...m }))
+      : [];
     this.noteSeq = Math.max(1, snap.noteSeq || this.notes.length + 1);
+    this.modSeq = Math.max(1, snap.modSeq || this.modulators.length + 1);
     this.autoEventSeq = Math.max(1, snap.autoEventSeq || 1);
     this.suppressedAutoEvents = new Set(snap.suppressedAutoEvents ?? []);
     this.fcReminderActive = Boolean(snap.fcReminderActive);
@@ -1880,7 +1997,7 @@ export class RoastEngine {
     }
 
     const summary: RoastSummary = {
-      version: 'v0.5.0',
+      version: 'v0.5.1',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,
