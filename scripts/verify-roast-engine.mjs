@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.5.3');
+  assert.equal(parsed.version, 'v0.6.0');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);

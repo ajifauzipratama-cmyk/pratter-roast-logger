@@ -1,4 +1,7 @@
-import type { SerialDeviceInfo } from '../platform/types.ts';
+import type {
+  RuntimePlatform,
+  SerialDeviceInfo,
+} from '../platform/types.ts';
 import {
   MODBUS_PRESETS,
   formatSerialLine,
@@ -136,11 +139,20 @@ export function createDiagnosticView(
     version: string;
     isAndroidNative: boolean;
     platformLabel?: string;
+    requiresUsbPermission?: boolean;
+    runtime?: RuntimePlatform;
     initialConfig: ModbusConfig;
     handlers: DiagnosticViewHandlers;
   },
 ): DiagnosticViewController {
-  const { version, isAndroidNative, platformLabel, handlers } = options;
+  const {
+    version,
+    isAndroidNative,
+    platformLabel,
+    requiresUsbPermission = true,
+    runtime,
+    handlers,
+  } = options;
 
   let currentConnectionState: ConnectionState = 'DISCONNECTED';
   let currentActiveDeviceId: string | null = null;
@@ -665,10 +677,16 @@ export function createDiagnosticView(
       nameEl.textContent = device.deviceName || `Device ${device.deviceId}`;
 
       const permBadge = document.createElement('span');
-      permBadge.className = device.hasPermission
-        ? 'font-mono-tech rounded border border-emerald-500/40 bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-300'
-        : 'font-mono-tech rounded border border-zinc-600 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300';
-      permBadge.textContent = device.hasPermission ? 'IZIN: AKTIF' : 'IZIN: BELUM';
+      if (!requiresUsbPermission) {
+        permBadge.className =
+          'font-mono-tech rounded border border-emerald-500/40 bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-300';
+        permBadge.textContent = 'SIAP';
+      } else {
+        permBadge.className = device.hasPermission
+          ? 'font-mono-tech rounded border border-emerald-500/40 bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-300'
+          : 'font-mono-tech rounded border border-zinc-600 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300';
+        permBadge.textContent = device.hasPermission ? 'IZIN: AKTIF' : 'IZIN: BELUM';
+      }
 
       cardTop.append(nameEl, permBadge);
 
@@ -695,14 +713,17 @@ export function createDiagnosticView(
       const actionRow = document.createElement('div');
       actionRow.className = 'mt-3 flex flex-wrap items-center gap-2';
 
-      const reqBtn = document.createElement('button');
-      reqBtn.type = 'button';
-      reqBtn.disabled = device.hasPermission;
-      reqBtn.className = device.hasPermission
-        ? 'cursor-not-allowed rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-500'
-        : 'cursor-pointer rounded-md border border-amber-500/60 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/25';
-      reqBtn.textContent = 'Request Permission';
-      reqBtn.addEventListener('click', () => handlers.onRequestPermission(device));
+      if (requiresUsbPermission) {
+        const reqBtn = document.createElement('button');
+        reqBtn.type = 'button';
+        reqBtn.disabled = device.hasPermission;
+        reqBtn.className = device.hasPermission
+          ? 'cursor-not-allowed rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-500'
+          : 'cursor-pointer rounded-md border border-amber-500/60 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/25';
+        reqBtn.textContent = 'Request Permission';
+        reqBtn.addEventListener('click', () => handlers.onRequestPermission(device));
+        actionRow.append(reqBtn);
+      }
 
       const connBtn = document.createElement('button');
       connBtn.type = 'button';
@@ -714,7 +735,8 @@ export function createDiagnosticView(
         connBtn.addEventListener('click', () => handlers.onDisconnectDevice());
       } else {
         const canConnect =
-          device.hasPermission && currentConnectionState !== 'CONNECTING';
+          (!requiresUsbPermission || device.hasPermission) &&
+          currentConnectionState !== 'CONNECTING';
         connBtn.disabled = !canConnect;
         connBtn.className = canConnect
           ? 'cursor-pointer rounded-md bg-cyan-500 px-3 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-cyan-400'
@@ -723,7 +745,7 @@ export function createDiagnosticView(
         connBtn.addEventListener('click', () => handlers.onConnectDevice(device));
       }
 
-      actionRow.append(reqBtn, connBtn);
+      actionRow.append(connBtn);
       card.append(cardTop, meta, actionRow);
       devicesContainer.append(card);
     }
@@ -822,7 +844,12 @@ export function createDiagnosticView(
   }
 
   setConfig(options.initialConfig);
-  if (isAndroidNative) {
+  if (runtime === 'desktop') {
+    showDeviceMessage(
+      'Sambungkan adapter USB-to-RS485 (COM port), lalu tekan "Scan USB Devices".',
+      'neutral',
+    );
+  } else if (isAndroidNative) {
     showDeviceMessage(
       'Sambungkan adapter USB-to-RS485 melalui kabel OTG, lalu tekan "Scan USB Devices".',
       'neutral',

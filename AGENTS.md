@@ -26,4 +26,9 @@ Aturan permanen proyek ini wajib dipatuhi pada seluruh tahap pengembangan.
 
 ## 6. Isolasi Adapter Platform
 - Seluruh akses ke plugin native (serial, filesystem/share, keep-awake, deteksi runtime) **wajib melalui `src/platform/`**.
-- File di luar `src/platform/` dilarang mengimpor langsung paket `@capacitor/*`, `@capacitor-community/*`, maupun `@leeskies/*` agar kode tetap siap lintas platform (Android Capacitor + Desktop Tauri v2).
+- File di luar `src/platform/` dilarang mengimpor langsung paket `@capacitor/*`, `@capacitor-community/*`, `@leeskies/*`, maupun `@tauri-apps/*` agar kode tetap siap lintas platform (Android Capacitor + Desktop Tauri v2).
+
+## 7. Keamanan Backend Desktop (Tauri v2)
+- `src-tauri/capabilities/default.json` wajib memakai izin minimal (`core:default`, `dialog:allow-save`, `fs:allow-write-file`, `fs:allow-write-text-file`) tanpa membuka akses filesystem bebas atau domain eksternal di CSP.
+- Backend Rust (`src-tauri/src/serial.rs`) wajib mempertahankan guard *defense-in-depth* READ-ONLY yang menolak seluruh frame `< 4` byte atau Function Code selain `0x03`/`0x04` sebelum menulis ke port serial.
+- Jangan memaksakan build Gradle atau bundle Tauri penuh di sandbox jika SDK/toolchain target tidak tersedia; kompilasi APK dan installer Windows `.exe` dijalankan lewat GitHub Actions.

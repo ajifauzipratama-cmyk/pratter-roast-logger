@@ -23,4 +23,7 @@ android/*.iml
 *.keystore
 *.jks
 
-# Note: package-lock.json and android/ MUST remain tracked in Git.
+# Tauri Rust build artifacts (keep src-tauri/Cargo.lock tracked for reproducible CI builds)
+src-tauri/target/
+
+# Note: package-lock.json, src-tauri/Cargo.lock, and android/ MUST remain tracked in Git.

@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Minimal offline capabilities for Roast Studio desktop window (save dialog & scoped write).","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-save","fs:allow-write-file","fs:allow-write-text-file"]}}

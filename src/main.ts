@@ -66,7 +66,7 @@ import {
 import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.5.3';
+const APP_VERSION = 'v0.6.0';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
 const ACTIVE_REF_STORAGE_KEY = 'roast_studio_active_ref_id';
 const ACTIVE_BBP_STORAGE_KEY = 'roast_studio_active_bbp.v1';
@@ -74,7 +74,7 @@ const DRAFT_SAVE_INTERVAL_MS = 5000;
 const BBP_MAX_DURATION_MS = 2700 * 1000;
 
 const platform = getPlatform();
-const isAndroidNative = platform.runtime === 'android';
+const isSerialNative = platform.serial.isSupported;
 
 function extractEngineOptions(cfg: ModbusConfig): RoastEngineOptions {
   return {
@@ -150,7 +150,7 @@ appRoot.replaceChildren(loggerContainer, diagContainer, historyContainer);
 
 let currentConfig: ModbusConfig = loadConfig();
 let currentTheme: ThemeMode = loadTheme();
-let sourceMode: SourceMode = isAndroidNative ? 'LIVE' : 'MOCK';
+let sourceMode: SourceMode = isSerialNative ? 'LIVE' : 'MOCK';
 let liveState: ConnectionState = 'DISCONNECTED';
 let mockState: ConnectionState = 'DISCONNECTED';
 let lastLiveError: string | null = null;
@@ -333,7 +333,7 @@ function showExportToast(status: ExportFileStatus, filename: string): void {
     status === 'shared'
       ? `File siap dibagikan: ${filename}`
       : status === 'saved'
-        ? `File tersimpan: ${filename}`
+        ? `File berhasil disimpan: ${filename}`
         : `File diunduh: ${filename}`;
   loggerView.showToast(msg, 'info');
   if (activeScreen === 'history') {
@@ -1319,8 +1319,10 @@ const loggerView = createLoggerView(loggerContainer, {
 
 const diagView = createDiagnosticView(diagContainer, {
   version: APP_VERSION,
-  isAndroidNative,
+  isAndroidNative: isSerialNative,
   platformLabel: platform.label,
+  requiresUsbPermission: platform.serial.requiresUsbPermission,
+  runtime: platform.runtime,
   initialConfig: currentConfig,
   handlers: {
     onBackToLogger() {
@@ -1430,7 +1432,7 @@ function showRecoveryDialog(draft: ActiveSessionDraft): void {
     void clearDraft()
       .catch(() => undefined)
       .finally(() => {
-        if (!isAndroidNative && sourceMode === 'MOCK') {
+        if (!isSerialNative && sourceMode === 'MOCK') {
           mockSerial.startPolling();
         }
         loggerView.showToast('Draft sesi lama dihapus.', 'warn');
@@ -1507,7 +1509,7 @@ async function checkCrashRecovery(): Promise<void> {
     );
   }
   notifyMemoryFallbackIfNeeded();
-  if (!isAndroidNative && sourceMode === 'MOCK') {
+  if (!isSerialNative && sourceMode === 'MOCK') {
     mockSerial.startPolling();
   }
 }
@@ -1581,9 +1583,9 @@ async function requestUsbPermission(device: SerialDeviceInfo): Promise<void> {
 }
 
 async function connectDevice(device: SerialDeviceInfo): Promise<void> {
-  if (!isAndroidNative) {
+  if (!isSerialNative) {
     diagView.appendSystemLog(
-      'Connect dibatalkan: USB Serial hanya tersedia di APK Android native.',
+      'Connect dibatalkan: USB Serial hanya tersedia di aplikasi native.',
       'SYS',
     );
     return;

@@ -126,7 +126,7 @@ function fmtDelta(sec: number | null): string {
   return sec !== null ? formatShortMmSs(sec) : '--';
 }
 
-const PNG_WATERMARK = 'Roast Studio v0.5.3';
+const PNG_WATERMARK = 'Roast Studio v0.6.0';
 const ET_DATASET_LABEL = 'ET (°C)';
 
 function truncateText(text: string, maxLen: number): string {

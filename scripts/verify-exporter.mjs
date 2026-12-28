@@ -38,7 +38,7 @@ function makeSampleBatch(overrides = {}) {
   const base = {
     id: 'batch_test_1',
     schemaVersion: 1,
-    appVersion: 'v0.5.3',
+    appVersion: 'v0.6.0',
     createdAtIso: '2026-12-26T08:30:00.000Z',
     updatedAtIso: '2026-12-26T08:45:00.000Z',
     sourceMode: 'LIVE',
@@ -54,7 +54,7 @@ function makeSampleBatch(overrides = {}) {
       cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
     },
     summary: {
-      version: 'v0.5.3',
+      version: 'v0.6.0',
       exportedAtIso: '2026-12-26T08:45:00.000Z',
       targetDtrPct: 18,
       rorWindowSec: 30,
@@ -167,7 +167,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   const b1 = makeSampleBatch();
   const singleParsed = JSON.parse(buildBatchJson(b1));
   assert.equal(singleParsed.schemaVersion, 1);
-  assert.equal(singleParsed.appVersion, 'v0.5.3');
+  assert.equal(singleParsed.appVersion, 'v0.6.0');
   assert.equal(singleParsed.meta.weightLossPct, 14.5);
   assert.equal(singleParsed.points.length, 4);
 
@@ -176,7 +176,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   );
   assert.equal(backupParsed.exportType, 'full_backup');
   assert.equal(backupParsed.schemaVersion, 1);
-  assert.equal(backupParsed.appVersion, 'v0.5.3');
+  assert.equal(backupParsed.appVersion, 'v0.6.0');
   assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
   assert.equal(backupParsed.batchCount, 1);
   assert.equal(backupParsed.batches[0].id, b1.id);

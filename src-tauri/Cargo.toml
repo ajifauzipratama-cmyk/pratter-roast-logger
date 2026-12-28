@@ -1,0 +1,23 @@
+[package]
+name = "roast-studio"
+version = "0.6.0"
+description = "Offline read-only Modbus RTU coffee roast logger"
+edition = "2021"
+license = "MIT"
+
+# Distinct lib name prevents MSVC output collision between lib and binary on Windows.
+[lib]
+name = "roast_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+serialport = "4"
+keepawake = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

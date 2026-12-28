@@ -1,6 +1,6 @@
 {
   "name": "roast-studio",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,6 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
+    "build:desktop": "tauri build",
     "test:modbus": "node scripts/verify-modbus.mjs",
     "test:roast": "node scripts/verify-roast-engine.mjs",
     "test:export": "node scripts/verify-exporter.mjs"
@@ -19,11 +21,15 @@
     "@capacitor/filesystem": "^8.1.7",
     "@capacitor/share": "^8.0.4",
     "@leeskies/capacitor-usb-serial": "^0.2.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-fs": "^2.8.0",
     "chart.js": "^4.6.4"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.7.2",
     "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
     "vite": "^8.4.5"
