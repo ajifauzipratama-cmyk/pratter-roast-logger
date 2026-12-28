@@ -8,13 +8,11 @@ import {
   LineElement,
   LinearScale,
   PointElement,
-  type Plugin,
 } from 'chart.js';
-import { calculatePhaseAvgRor, type PhaseAvgRor } from './batchMath.ts';
+import { calculatePhaseDurations } from './batchMath.ts';
 import type { BatchRecord } from './batchTypes.ts';
 import { base64ToBytes } from './binary.ts';
-import { formatMmSs } from './exportFormatters.ts';
-import type { RoastEvent } from './roastEngine.ts';
+import { createChartScopePlugin } from '../ui/chartScopePlugin.ts';
 
 export {
   buildAllBatchesJson,
@@ -35,7 +33,7 @@ export interface ExportResult {
   filename: string;
 }
 
-interface Palette {
+interface ExportPalette {
   pageBg: string;
   headerBg: string;
   footerBg: string;
@@ -57,20 +55,10 @@ interface Palette {
   badgeMockBg: string;
   badgeMockBorder: string;
   badgeMockText: string;
-  bandDry: string;
-  bandMid: string;
-  bandDev: string;
-  barDry: string;
-  barMid: string;
-  barDev: string;
-  eventText: string;
-  eventTempText: string;
-  leaderLine: string;
-  dotStroke: string;
   footerAccent: string;
 }
 
-function getPalette(theme: PngReportTheme): Palette {
+function getExportPalette(theme: PngReportTheme): ExportPalette {
   if (theme === 'dark') {
     return {
       pageBg: '#0B0D10',
@@ -94,16 +82,6 @@ function getPalette(theme: PngReportTheme): Palette {
       badgeMockBg: 'rgba(120, 53, 15, 0.75)',
       badgeMockBorder: '#F59E0B',
       badgeMockText: '#FCD34D',
-      bandDry: 'rgba(34, 197, 94, 0.08)',
-      bandMid: 'rgba(245, 158, 11, 0.09)',
-      bandDev: 'rgba(234, 88, 12, 0.11)',
-      barDry: '#22C55E',
-      barMid: '#F59E0B',
-      barDev: '#F97316',
-      eventText: '#E4E4E7',
-      eventTempText: '#F8FAFC',
-      leaderLine: 'rgba(226, 232, 240, 0.68)',
-      dotStroke: '#0B0D10',
       footerAccent: '#38BDF8',
     };
   }
@@ -130,16 +108,6 @@ function getPalette(theme: PngReportTheme): Palette {
     badgeMockBg: '#FEF3C7',
     badgeMockBorder: '#D97706',
     badgeMockText: '#92400E',
-    bandDry: 'rgba(16, 185, 129, 0.08)',
-    bandMid: 'rgba(245, 158, 11, 0.09)',
-    bandDev: 'rgba(194, 65, 12, 0.09)',
-    barDry: '#10B981',
-    barMid: '#D97706',
-    barDev: '#C2410C',
-    eventText: '#334155',
-    eventTempText: '#0F172A',
-    leaderLine: 'rgba(51, 65, 85, 0.65)',
-    dotStroke: '#FFFFFF',
     footerAccent: '#0284C7',
   };
 }
@@ -151,6 +119,10 @@ function formatShortMmSs(totalSec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function fmtDelta(sec: number | null): string {
+  return sec !== null ? formatShortMmSs(sec) : '--';
+}
+
 function truncateText(text: string, maxLen: number): string {
   const singleLine = text.replace(/\s+/g, ' ').trim();
   if (singleLine.length <= maxLen) {
@@ -159,246 +131,9 @@ function truncateText(text: string, maxLen: number): string {
   return `${singleLine.slice(0, maxLen - 1)}…`;
 }
 
-function createScopeReportPlugin(params: {
-  batch: BatchRecord;
-  palette: Palette;
-  avgRor: PhaseAvgRor;
-}): Plugin<'line'> {
-  const { batch, palette, avgRor } = params;
-  const events = batch.summary.events;
-  const findEv = (type: RoastEvent['type']) => events.find((e) => e.type === type);
-
-  const chargeEv = findEv('CHARGE');
-  const deEv = findEv('DRY_END');
-  const fcEv = findEv('FC_START');
-  const dropEv = findEv('DROP');
-  const { dryPct, midPct, devPct } = batch.summary.phases;
-
-  return {
-    id: 'scopeClassicReport',
-    beforeDatasetsDraw(chart) {
-      const { ctx, chartArea, scales, width, height } = chart;
-      const xScale = scales.x;
-
-      // Solid chart background
-      ctx.save();
-      ctx.fillStyle = palette.pageBg;
-      ctx.fillRect(0, 0, width, height);
-
-      if (!xScale || !chartArea) {
-        ctx.restore();
-        return;
-      }
-
-      const toClampedX = (timeSec: number) =>
-        Math.min(
-          chartArea.right,
-          Math.max(chartArea.left, xScale.getPixelForValue(timeSec / 60)),
-        );
-
-      // Soft translucent vertical phase bands
-      if (chargeEv && deEv && deEv.timeSec > chargeEv.timeSec) {
-        const x1 = toClampedX(chargeEv.timeSec);
-        const x2 = toClampedX(deEv.timeSec);
-        ctx.fillStyle = palette.bandDry;
-        ctx.fillRect(x1, chartArea.top, x2 - x1, chartArea.bottom - chartArea.top);
-      }
-      if (deEv && fcEv && fcEv.timeSec > deEv.timeSec) {
-        const x1 = toClampedX(deEv.timeSec);
-        const x2 = toClampedX(fcEv.timeSec);
-        ctx.fillStyle = palette.bandMid;
-        ctx.fillRect(x1, chartArea.top, x2 - x1, chartArea.bottom - chartArea.top);
-      }
-      if (fcEv && dropEv && dropEv.timeSec > fcEv.timeSec) {
-        const x1 = toClampedX(fcEv.timeSec);
-        const x2 = toClampedX(dropEv.timeSec);
-        ctx.fillStyle = palette.bandDev;
-        ctx.fillRect(x1, chartArea.top, x2 - x1, chartArea.bottom - chartArea.top);
-      }
-
-      ctx.restore();
-    },
-    afterDatasetsDraw(chart) {
-      const { ctx, chartArea, scales } = chart;
-      const xScale = scales.x;
-      const yScale = scales.y;
-      if (!xScale || !yScale || !chartArea) {
-        return;
-      }
-
-      const toClampedX = (timeSec: number) =>
-        Math.min(
-          chartArea.right,
-          Math.max(chartArea.left, xScale.getPixelForValue(timeSec / 60)),
-        );
-
-      ctx.save();
-
-      // 1. Horizontal Phase Bar near top of chartArea aligned to exact X coordinates
-      const barY = chartArea.top + 30;
-      const barH = 12;
-      const segments: Array<{
-        start: RoastEvent | undefined;
-        end: RoastEvent | undefined;
-        color: string;
-        pct: number | null;
-        ror: number | null;
-      }> = [
-        { start: chargeEv, end: deEv, color: palette.barDry, pct: dryPct, ror: avgRor.dry },
-        { start: deEv, end: fcEv, color: palette.barMid, pct: midPct, ror: avgRor.mid },
-        { start: fcEv, end: dropEv, color: palette.barDev, pct: devPct, ror: avgRor.dev },
-      ];
-
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-
-      for (const seg of segments) {
-        if (!seg.start || !seg.end || seg.end.timeSec <= seg.start.timeSec) {
-          continue;
-        }
-        const x1 = toClampedX(seg.start.timeSec);
-        const x2 = toClampedX(seg.end.timeSec);
-        const w = x2 - x1;
-        if (w < 6) {
-          continue;
-        }
-
-        ctx.fillStyle = seg.color;
-        ctx.fillRect(x1, barY, w, barH);
-
-        // Segment divider line
-        ctx.strokeStyle = palette.pageBg;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x2, barY - 1);
-        ctx.lineTo(x2, barY + barH + 1);
-        ctx.stroke();
-
-        // Only draw text labels if the segment is wide enough to avoid crowding
-        if (w >= 76) {
-          const midX = x1 + w / 2;
-          const durText = formatShortMmSs(seg.end.timeSec - seg.start.timeSec);
-          const pctText = seg.pct !== null ? `  ${seg.pct.toFixed(1)}%` : '';
-          ctx.fillStyle = palette.titleText;
-          ctx.font = '700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-          ctx.fillText(`${durText}${pctText}`, midX, barY - 12);
-
-          if (seg.ror !== null && w >= 92) {
-            ctx.fillStyle = palette.subText;
-            ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-            ctx.fillText(`${seg.ror.toFixed(1)}°C/min`, midX, barY + barH + 13);
-          }
-        }
-      }
-
-      // 2. Inline curve event markers with short diagonal leader line
-      const eventDisplayLabel: Record<RoastEvent['type'], string> = {
-        CHARGE: 'CHARGE',
-        TP: 'TP',
-        DRY_END: 'DE',
-        FC_START: 'FCs',
-        DROP: 'DROP',
-      };
-
-      const dotColorByType: Record<RoastEvent['type'], string> = {
-        CHARGE: palette.btLine,
-        TP: '#8B5CF6',
-        DRY_END: palette.barDry,
-        FC_START: '#E11D48',
-        DROP: palette.barDev,
-      };
-
-      for (const ev of events) {
-        const rawX = xScale.getPixelForValue(ev.timeSec / 60);
-        if (rawX < chartArea.left - 2 || rawX > chartArea.right + 2) {
-          continue;
-        }
-        const rawY = yScale.getPixelForValue(ev.bt);
-        const dotX = Math.min(chartArea.right, Math.max(chartArea.left, rawX));
-        const dotY = Math.min(chartArea.bottom, Math.max(chartArea.top, rawY));
-        const dotColor = dotColorByType[ev.type];
-        const autoMark = ev.source === 'auto' ? '*' : '';
-
-        // Subtle vertical guide line from curve down to X axis
-        ctx.save();
-        ctx.strokeStyle = dotColor;
-        ctx.globalAlpha = 0.28;
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(dotX, dotY + 6);
-        ctx.lineTo(dotX, chartArea.bottom);
-        ctx.stroke();
-        ctx.restore();
-
-        // Anchor dot on BT curve
-        ctx.beginPath();
-        ctx.arc(dotX, dotY, 5.5, 0, Math.PI * 2);
-        ctx.fillStyle = dotColor;
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = palette.dotStroke;
-        ctx.stroke();
-
-        // Choose diagonal leader direction so temp label stays inside chartArea
-        const nearRight = dotX > chartArea.right - 95;
-        const nearLeft = dotX < chartArea.left + 85;
-        const nearTop = dotY < chartArea.top + 88;
-        const dx = ev.type === 'DROP' || nearRight ? -18 : nearLeft ? 18 : ev.type === 'CHARGE' ? 18 : -16;
-        const dy = nearTop ? -14 : -26;
-
-        const tempText = `${ev.bt.toFixed(1)}°`;
-        ctx.font = '700 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-        const tempW = ctx.measureText(tempText).width;
-        let tx = dotX + dx;
-        let ty = dotY + dy;
-
-        tx = Math.min(
-          chartArea.right - tempW / 2 - 6,
-          Math.max(chartArea.left + tempW / 2 + 6, tx),
-        );
-        ty = Math.min(
-          chartArea.bottom - 30,
-          Math.max(barY + barH + 26, ty),
-        );
-
-        // Short diagonal leader line upward to temperature text
-        ctx.strokeStyle = palette.leaderLine;
-        ctx.lineWidth = 1.3;
-        ctx.beginPath();
-        ctx.moveTo(dotX, dotY - 4);
-        ctx.lineTo(tx, ty + 8);
-        ctx.stroke();
-
-        ctx.fillStyle = palette.eventTempText;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(tempText, tx, ty);
-
-        // Event name + time below curve point
-        const bottomLabel =
-          ev.type === 'CHARGE'
-            ? `CHARGE${autoMark}`
-            : `${eventDisplayLabel[ev.type]}${autoMark} ${formatShortMmSs(ev.timeSec)}`;
-        ctx.font = '700 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-        const bW = ctx.measureText(bottomLabel).width;
-        const bx = Math.min(
-          chartArea.right - bW / 2 - 6,
-          Math.max(chartArea.left + bW / 2 + 6, dotX),
-        );
-        const by = Math.min(chartArea.bottom - 12, dotY + 20);
-
-        ctx.fillStyle = palette.eventText;
-        ctx.fillText(bottomLabel, bx, by);
-      }
-
-      ctx.restore();
-    },
-  };
-}
-
 /**
- * Renders a crisp 1600x900 PNG roast profile report (Scope/Classic style).
+ * Renders a crisp 1600x900 PNG roast profile report (Scope/Classic style)
+ * using the shared `chartScopePlugin`.
  * Supports 'light' (default print/clean) and 'dark' (#0B0D10).
  * Returns raw base64 string (without `data:image/png;base64,` prefix).
  */
@@ -411,8 +146,8 @@ export function renderBatchChartPngBase64(
   const CHART_W = 1520;
   const CHART_H = 656;
 
-  const palette = getPalette(theme);
-  const avgRor = calculatePhaseAvgRor(batch.summary);
+  const palette = getExportPalette(theme);
+  const durations = calculatePhaseDurations(batch.summary);
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = OUT_W;
@@ -500,7 +235,7 @@ export function renderBatchChartPngBase64(
     if (pt.bt > maxTemp) maxTemp = pt.bt;
     if (hasEtData && pt.et !== null && pt.et > maxTemp) maxTemp = pt.et;
   }
-  const yMax = maxTemp > 235 ? 300 : 250;
+  const yMax = maxTemp > 250 ? 300 : 280;
   const maxMin = Math.max(
     10,
     Math.ceil(
@@ -648,7 +383,19 @@ export function renderBatchChartPngBase64(
         },
       },
     },
-    plugins: [createScopeReportPlugin({ batch, palette, avgRor })],
+    plugins: [
+      createChartScopePlugin({
+        theme,
+        mode: 'export',
+        events: batch.summary.events,
+        phases: batch.summary.phases,
+        elapsedSec: batch.summary.durationSec,
+        isLiveRoasting: false,
+        currentPoint: null,
+        projectionEndLabel: null,
+        fillBackground: true,
+      }),
+    ],
   });
 
   try {
@@ -668,26 +415,18 @@ export function renderBatchChartPngBase64(
   outCtx.lineTo(OUT_W, footerTop);
   outCtx.stroke();
 
-  const evBy = (type: RoastEvent['type']) =>
-    batch.summary.events.find((e) => e.type === type);
-  const evText = (type: RoastEvent['type'], label: string) => {
-    const ev = evBy(type);
-    return ev
-      ? `${label} ${formatShortMmSs(ev.timeSec)} (${ev.bt.toFixed(1)}°)`
-      : `${label} --`;
-  };
-
+  // Footer Row 1: Delta Phase Durations
   const { devPct } = batch.summary.phases;
+  const dtrText = devPct !== null ? `${devPct.toFixed(1)}%` : '--';
   const line1 = [
-    `TOTAL ${formatMmSs(batch.summary.durationSec)}`,
-    evText('CHARGE', 'CHG'),
-    evText('TP', 'TP'),
-    evText('DRY_END', 'DE'),
-    evText('FC_START', 'FC'),
-    evText('DROP', 'DROP'),
-    `DTR ${devPct !== null ? `${devPct.toFixed(1)}%` : '--'}`,
+    `TOTAL ${formatShortMmSs(batch.summary.durationSec)}`,
+    `CHG→TP ${fmtDelta(durations.chgToTpSec)}`,
+    `TP→DE ${fmtDelta(durations.tpToDeSec)}`,
+    `DE→FC ${fmtDelta(durations.midSec)}`,
+    `FC→DROP ${fmtDelta(durations.devSec)} (DTR ${dtrText})`,
   ].join('   |   ');
 
+  // Footer Row 2: Metadata
   const weightPart =
     batch.meta.greenWeightG !== null && batch.meta.roastedWeightG !== null
       ? `BERAT ${batch.meta.greenWeightG}→${batch.meta.roastedWeightG}g${

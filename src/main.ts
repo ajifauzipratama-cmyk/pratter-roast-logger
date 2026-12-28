@@ -192,6 +192,34 @@ function showExportToast(status: 'shared' | 'downloaded' | 'cancelled', filename
   }
 }
 
+async function refreshBaselineDeFromHistory(): Promise<void> {
+  try {
+    const items = await listBatchSummaries();
+    const deSecs: number[] = [];
+    for (const item of items) {
+      if (item.sourceMode !== 'LIVE') {
+        continue;
+      }
+      const deEv = item.summary.events.find((e) => e.type === 'DRY_END');
+      if (deEv && Number.isFinite(deEv.timeSec) && deEv.timeSec > 0) {
+        deSecs.push(deEv.timeSec);
+        if (deSecs.length >= 5) {
+          break;
+        }
+      }
+    }
+    if (deSecs.length === 0) {
+      roastEngine.setBaselineDeSec(null);
+      return;
+    }
+    const avg = deSecs.reduce((acc, v) => acc + v, 0) / deSecs.length;
+    roastEngine.setBaselineDeSec(avg);
+  } catch (err) {
+    const info = getErrorInfo(err);
+    diagView.appendSystemLog(`Gagal menghitung baseline DE: ${info.message}`, 'ERR');
+  }
+}
+
 async function refreshHistoryView(): Promise<void> {
   try {
     const items = await listBatchSummaries();
@@ -277,6 +305,7 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
     await saveBatch(record);
     // Clear recovery draft ONLY AFTER batch record is persisted successfully.
     await clearDraft();
+    void refreshBaselineDeFromHistory();
 
     currentFinishedBatchId = record.id;
     notifyMemoryFallbackIfNeeded();
@@ -521,6 +550,7 @@ const reportModal = createReportModal({
     if (currentFinishedBatchId === id) {
       currentFinishedBatchId = null;
     }
+    void refreshBaselineDeFromHistory();
     await refreshHistoryView();
     loggerView.showToast('Batch berhasil dihapus dari perangkat.', 'warn');
   },
@@ -1098,6 +1128,7 @@ async function connectDevice(device: SerialDeviceInfo): Promise<void> {
 // Initial bootstrap
 loggerView.setSnapshot(roastEngine.getSnapshot());
 syncSourceStatus();
+void refreshBaselineDeFromHistory();
 void checkCrashRecovery();
 
 diagView.appendSystemLog(

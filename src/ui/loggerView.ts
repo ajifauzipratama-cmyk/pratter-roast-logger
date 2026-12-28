@@ -6,11 +6,15 @@ import {
   LinearScale,
   PointElement,
   Tooltip,
-  type Plugin,
 } from 'chart.js';
 import type { MockSpeed } from '../hardware/mockSerial.ts';
 import type { ConnectionState } from '../hardware/serial.ts';
-import type { RoastEvent, RoastSnapshot } from '../core/roastEngine.ts';
+import type { RoastSnapshot } from '../core/roastEngine.ts';
+import {
+  createChartScopePlugin,
+  type ChartScopePluginState,
+  type ScopeProjectionLabel,
+} from './chartScopePlugin.ts';
 
 Chart.register(
   LineController,
@@ -73,132 +77,6 @@ function formatCountdown(remainingSec: number): string {
   return `${sign}${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-interface MarkerPluginState {
-  events: RoastEvent[];
-  theme: ThemeMode;
-  projectionEndLabel: { timeSec: number; bt: number; text: string } | null;
-}
-
-function createEventMarkersPlugin(state: MarkerPluginState): Plugin<'line'> {
-  return {
-    id: 'pratterEventMarkers',
-    afterDatasetsDraw(chart) {
-      const xScale = chart.scales.x;
-      const yScale = chart.scales.y;
-      if (!xScale || !yScale) {
-        return;
-      }
-
-      const ctx = chart.ctx;
-      const isDark = state.theme === 'dark';
-
-      const colorByType: Record<RoastEvent['type'], string> = {
-        CHARGE: isDark ? '#e4e4e7' : '#334155',
-        TP: isDark ? '#a78bfa' : '#7c3aed',
-        DRY_END: isDark ? '#fbbf24' : '#d97706',
-        FC_START: isDark ? '#fb7185' : '#e11d48',
-        DROP: isDark ? '#34d399' : '#059669',
-      };
-
-      const labelBg = isDark ? 'rgba(11, 13, 16, 0.88)' : 'rgba(255, 255, 255, 0.92)';
-
-      ctx.save();
-      ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-
-      state.events.forEach((ev, idx) => {
-        const x = xScale.getPixelForValue(ev.timeSec / 60);
-        if (x < chart.chartArea.left || x > chart.chartArea.right) {
-          return;
-        }
-        const y = yScale.getPixelForValue(ev.bt);
-        const color = colorByType[ev.type];
-
-        // Vertical guide line
-        ctx.save();
-        ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.45;
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(x, chart.chartArea.top);
-        ctx.lineTo(x, chart.chartArea.bottom);
-        ctx.stroke();
-        ctx.restore();
-
-        // Anchor dot on BT curve
-        ctx.beginPath();
-        ctx.arc(x, y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = color;
-        ctx.fill();
-        ctx.lineWidth = 1.5;
-        ctx.strokeStyle = isDark ? '#0b0d10' : '#ffffff';
-        ctx.stroke();
-
-        // Inline pill label staggered slightly near top of chart area
-        const autoMark = ev.source === 'auto' ? '*' : '';
-        const text = `${ev.label}${autoMark} ${ev.bt.toFixed(0)}°`;
-        const metrics = ctx.measureText(text);
-        const pillW = metrics.width + 10;
-        const pillH = 17;
-        const rowOffset = (idx % 2) * 20;
-        const pillX = Math.min(
-          chart.chartArea.right - pillW / 2 - 2,
-          Math.max(chart.chartArea.left + pillW / 2 + 2, x),
-        );
-        const pillY = chart.chartArea.top + 11 + rowOffset;
-
-        ctx.fillStyle = labelBg;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(pillX - pillW / 2, pillY - pillH / 2, pillW, pillH, 4);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = color;
-        ctx.fillText(text, pillX, pillY + 0.5);
-      });
-
-      // Static label at the end of the FC dashed projection line (no sticky tooltip)
-      if (state.projectionEndLabel) {
-        const proj = state.projectionEndLabel;
-        const rawX = xScale.getPixelForValue(proj.timeSec / 60);
-        const rawY = yScale.getPixelForValue(proj.bt);
-        if (rawX >= chart.chartArea.left && rawX <= chart.chartArea.right + 4) {
-          const text = proj.text;
-          const metrics = ctx.measureText(text);
-          const pillW = metrics.width + 10;
-          const pillH = 17;
-          const pillX = Math.min(
-            chart.chartArea.right - pillW / 2 - 4,
-            Math.max(chart.chartArea.left + pillW / 2 + 4, rawX),
-          );
-          const pillY = Math.min(
-            chart.chartArea.bottom - pillH / 2 - 4,
-            Math.max(chart.chartArea.top + pillH / 2 + 4, rawY - 14),
-          );
-          const projColor = isDark ? '#fbbf24' : '#b45309';
-
-          ctx.fillStyle = labelBg;
-          ctx.strokeStyle = projColor;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.roundRect(pillX - pillW / 2, pillY - pillH / 2, pillW, pillH, 4);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.fillStyle = projColor;
-          ctx.fillText(text, pillX, pillY + 0.5);
-        }
-      }
-
-      ctx.restore();
-    },
-  };
-}
-
 function createInlineReadout(
   valueClass: string,
   unitText: string,
@@ -235,10 +113,23 @@ export function createLoggerView(
   let targetDtrPct = options.initialTargetDtrPct;
   let latestNotes: RoastSnapshot['notes'] = [];
 
-  const markerState: MarkerPluginState = {
-    events: [],
+  const scopeState: ChartScopePluginState = {
     theme: currentTheme,
+    mode: 'live',
+    events: [],
+    phases: {
+      drySec: null,
+      midSec: null,
+      devSec: null,
+      dryPct: null,
+      midPct: null,
+      devPct: null,
+    },
+    elapsedSec: 0,
+    isLiveRoasting: false,
+    currentPoint: null,
     projectionEndLabel: null,
+    fillBackground: false,
   };
 
   const shell = document.createElement('main');
@@ -445,55 +336,18 @@ export function createLoggerView(
   centerGrid.className =
     'grid min-h-0 flex-1 grid-cols-1 gap-2.5 lg:grid-cols-12';
 
-  // Left: Chart + Phase Bar
+  // Left: Full-height Chart (Phase Bar lives inside chartScopePlugin at top of chart)
   const chartCol = document.createElement('section');
   chartCol.className =
-    'theme-panel flex min-h-[300px] flex-col rounded-lg border p-2.5 lg:col-span-9 lg:min-h-0';
+    'theme-panel flex min-h-[320px] flex-col rounded-lg border p-2.5 lg:col-span-9 lg:min-h-0';
 
   const canvasWrap = document.createElement('div');
-  canvasWrap.className = 'relative min-h-[240px] flex-1 lg:min-h-0';
+  canvasWrap.className = 'relative min-h-[280px] flex-1 lg:min-h-0';
 
   const canvas = document.createElement('canvas');
   canvasWrap.append(canvas);
 
-  // Phase Bar directly below chart
-  const phaseBarWrap = document.createElement('div');
-  phaseBarWrap.className = 'mt-2 shrink-0 space-y-1';
-
-  const phaseBarTrack = document.createElement('div');
-  phaseBarTrack.className =
-    'theme-inset flex h-3 w-full overflow-hidden rounded-full border';
-
-  const phaseDryBar = document.createElement('div');
-  phaseDryBar.className = 'h-full bg-sky-500/85 transition-all duration-300';
-  phaseDryBar.style.width = '0%';
-
-  const phaseMidBar = document.createElement('div');
-  phaseMidBar.className = 'h-full bg-amber-500/90 transition-all duration-300';
-  phaseMidBar.style.width = '0%';
-
-  const phaseDevBar = document.createElement('div');
-  phaseDevBar.className = 'h-full bg-emerald-500/90 transition-all duration-300';
-  phaseDevBar.style.width = '0%';
-
-  phaseBarTrack.append(phaseDryBar, phaseMidBar, phaseDevBar);
-
-  const phaseLegend = document.createElement('div');
-  phaseLegend.className =
-    'font-mono-tech flex flex-wrap items-center justify-between gap-2 text-[10px] font-semibold';
-  const dryLeg = document.createElement('span');
-  dryLeg.className = 'text-sky-400';
-  dryLeg.textContent = 'DRYING: --';
-  const midLeg = document.createElement('span');
-  midLeg.className = 'text-amber-400';
-  midLeg.textContent = 'MAILLARD: --';
-  const devLeg = document.createElement('span');
-  devLeg.className = 'text-emerald-400';
-  devLeg.textContent = 'DEVELOPMENT: --';
-  phaseLegend.append(dryLeg, midLeg, devLeg);
-
-  phaseBarWrap.append(phaseBarTrack, phaseLegend);
-  chartCol.append(canvasWrap, phaseBarWrap);
+  chartCol.append(canvasWrap);
 
   // Right: Large Tabular Readouts Panel (25%)
   const sideCol = document.createElement('aside');
@@ -541,7 +395,28 @@ export function createLoggerView(
   );
   rorCard.append(rorLbl, rorReadout.root);
 
-  // Dynamic EST. FC Card (visible during ROASTING before FC_START when prediction active)
+  // Dynamic EST. DE Card (visible during ROASTING before DE / BT >= targetDeTempC)
+  const estDeCard = document.createElement('div');
+  estDeCard.className =
+    'theme-panel hidden flex-col justify-center gap-1 rounded-lg border border-sky-500/50 px-4 py-3';
+  const estDeTop = document.createElement('div');
+  estDeTop.className = 'flex items-center justify-between gap-2';
+  const estDeTitle = document.createElement('span');
+  estDeTitle.className = 'text-[11px] font-bold tracking-wider text-sky-400';
+  estDeTitle.textContent = 'EST. DE';
+  estDeTop.append(estDeTitle);
+
+  const estDeClockEl = document.createElement('div');
+  estDeClockEl.className = 'font-mono-tech text-3xl font-bold text-sky-400';
+  estDeClockEl.textContent = '--:--';
+
+  const estDeSubEl = document.createElement('div');
+  estDeSubEl.className = 'font-mono-tech text-xs theme-text-secondary';
+  estDeSubEl.textContent = 'Menunggu TP · Target 150 °C';
+
+  estDeCard.append(estDeTop, estDeClockEl, estDeSubEl);
+
+  // Dynamic EST. FC Card (visible during ROASTING post-DE / BT >= targetDeTempC before FC_START)
   const estFcCard = document.createElement('div');
   estFcCard.className =
     'theme-panel hidden flex-col justify-center gap-1 rounded-lg border border-amber-500/50 px-4 py-3';
@@ -590,7 +465,7 @@ export function createLoggerView(
 
   dtrCard.append(dtrTop, dtrCountdownEl, dtrSubEl, anomalyReasonEl);
 
-  sideCol.append(etCard, btCard, rorCard, estFcCard, dtrCard);
+  sideCol.append(etCard, btCard, rorCard, estDeCard, estFcCard, dtrCard);
   centerGrid.append(chartCol, sideCol);
 
   // ==================== SAFE-TOUCH FOOTER (min-h 60px) ====================
@@ -904,7 +779,7 @@ export function createLoggerView(
           type: 'linear',
           position: 'left',
           min: 0,
-          max: 250,
+          max: 280,
           title: {
             display: true,
             text: 'Suhu (°C)',
@@ -941,7 +816,7 @@ export function createLoggerView(
         },
       },
     },
-    plugins: [createEventMarkersPlugin(markerState)],
+    plugins: [createChartScopePlugin(scopeState)],
   });
 
   function applyChartTheme(theme: ThemeMode): void {
@@ -950,7 +825,7 @@ export function createLoggerView(
     const tickColor = isDark ? '#a1a1aa' : '#334155';
     const titleColor = isDark ? '#d4d4d8' : '#1e293b';
 
-    markerState.theme = theme;
+    scopeState.theme = theme;
 
     // Projection line contrast
     chart.data.datasets[3].borderColor = isDark ? '#94A3B8' : '#64748B';
@@ -1098,23 +973,20 @@ export function createLoggerView(
       snapshot.ror !== null ? snapshot.ror.toFixed(1) : '--.-';
 
     // Header phase metrics
-    const { dryPct, midPct, devPct, drySec, midSec, devSec } = snapshot.phases;
+    const { dryPct, midPct, devPct } = snapshot.phases;
     dryMetric.val.textContent = dryPct !== null ? `${dryPct.toFixed(1)}%` : '--%';
     midMetric.val.textContent = midPct !== null ? `${midPct.toFixed(1)}%` : '--%';
     devMetric.val.textContent = devPct !== null ? `${devPct.toFixed(1)}%` : '--%';
 
-    // Phase Bar proportions
-    phaseDryBar.style.width = `${dryPct ?? 0}%`;
-    phaseMidBar.style.width = `${midPct ?? 0}%`;
-    phaseDevBar.style.width = `${devPct ?? 0}%`;
-    dryLeg.textContent =
-      drySec !== null ? `DRYING: ${formatClock(drySec)} (${(dryPct ?? 0).toFixed(1)}%)` : 'DRYING: --';
-    midLeg.textContent =
-      midSec !== null ? `MAILLARD: ${formatClock(midSec)} (${(midPct ?? 0).toFixed(1)}%)` : 'MAILLARD: --';
-    devLeg.textContent =
-      devSec !== null ? `DEV: ${formatClock(devSec)} (${(devPct ?? 0).toFixed(1)}%)` : 'DEVELOPMENT: --';
+    // Hide all dynamic estimate/target cards before updating active one (ensures clean PREHEAT/IDLE state)
+    estDeCard.classList.add('hidden');
+    estDeCard.classList.remove('flex');
+    estFcCard.classList.add('hidden');
+    estFcCard.classList.remove('flex');
+    dtrCard.classList.add('hidden');
+    dtrCard.classList.remove('flex');
 
-    // >FC / Target Drop countdown
+    // >DE / >FC / Target Drop countdown & right-panel dynamic card
     if (snapshot.dtrTarget) {
       etaLabel.textContent = 'DROP';
       etaValue.textContent = formatCountdown(snapshot.dtrTarget.remainingSec);
@@ -1122,9 +994,6 @@ export function createLoggerView(
         snapshot.dtrTarget.remainingSec <= 15
           ? 'text-xs font-bold text-red-400'
           : 'text-xs font-bold text-emerald-400';
-
-      estFcCard.classList.add('hidden');
-      estFcCard.classList.remove('flex');
 
       dtrCard.classList.remove('hidden');
       dtrCard.classList.add('flex');
@@ -1151,32 +1020,50 @@ export function createLoggerView(
         anomalyPill.classList.add('hidden');
         anomalyReasonEl.classList.add('hidden');
       }
-    } else if (snapshot.fcPrediction) {
+    } else if (snapshot.fcPrediction && snapshot.state === 'ROASTING') {
       const pred = snapshot.fcPrediction;
       etaLabel.textContent = '>FC';
       etaValue.textContent = `${formatClock(pred.predictedFcSec)} (-${formatClock(pred.etaFcSec)})`;
       etaValue.className = 'text-xs font-bold text-amber-400';
 
-      if (snapshot.state === 'ROASTING') {
-        estFcCard.classList.remove('hidden');
-        estFcCard.classList.add('flex');
-        estFcClockEl.textContent = formatClock(pred.predictedFcSec);
-        estFcSubEl.textContent = `Sisa -${formatClock(pred.etaFcSec)} · Target ${pred.targetFcTempC} °C`;
-      } else {
-        estFcCard.classList.add('hidden');
-        estFcCard.classList.remove('flex');
-      }
+      estFcCard.classList.remove('hidden');
+      estFcCard.classList.add('flex');
+      estFcClockEl.textContent = formatClock(pred.predictedFcSec);
+      estFcSubEl.textContent = `Sisa -${formatClock(pred.etaFcSec)} · Target ${pred.targetFcTempC} °C`;
+    } else if (
+      snapshot.state === 'ROASTING' &&
+      snapshot.dePredictionSource !== null
+    ) {
+      etaLabel.textContent = '>DE';
+      etaValue.className = 'text-xs font-bold text-sky-400';
 
-      dtrCard.classList.add('hidden');
-      dtrCard.classList.remove('flex');
+      estDeCard.classList.remove('hidden');
+      estDeCard.classList.add('flex');
+
+      if (
+        snapshot.dePredictionSource === 'ror' &&
+        snapshot.predictedDeSec !== null &&
+        snapshot.etaDeSec !== null
+      ) {
+        etaValue.textContent = `${formatClock(snapshot.predictedDeSec)} (-${formatClock(snapshot.etaDeSec)})`;
+        estDeClockEl.textContent = formatClock(snapshot.predictedDeSec);
+        estDeSubEl.textContent = `Sisa -${formatClock(snapshot.etaDeSec)} · Target ${snapshot.targetDeTempC} °C`;
+      } else if (
+        snapshot.dePredictionSource === 'baseline' &&
+        snapshot.predictedDeSec !== null
+      ) {
+        etaValue.textContent = `~${formatClock(snapshot.predictedDeSec)}`;
+        estDeClockEl.textContent = `~${formatClock(snapshot.predictedDeSec)}`;
+        estDeSubEl.textContent = `Basis riwayat · Target ${snapshot.targetDeTempC} °C`;
+      } else {
+        etaValue.textContent = '--:--';
+        estDeClockEl.textContent = '--:--';
+        estDeSubEl.textContent = `Menunggu TP · Target ${snapshot.targetDeTempC} °C`;
+      }
     } else {
-      etaLabel.textContent = '>FC';
+      etaLabel.textContent = '>DE';
       etaValue.textContent = '--:--';
-      etaValue.className = 'text-xs font-bold text-amber-400';
-      estFcCard.classList.add('hidden');
-      estFcCard.classList.remove('flex');
-      dtrCard.classList.add('hidden');
-      dtrCard.classList.remove('flex');
+      etaValue.className = 'text-xs font-bold text-sky-400';
     }
 
     // COOLING countdown pill in header
@@ -1252,21 +1139,48 @@ export function createLoggerView(
       }
     }
 
-    const projPts =
-      snapshot.dtrTarget && snapshot.dtrTarget.points.length >= 2
-        ? snapshot.dtrTarget.points
-        : snapshot.fcPrediction && snapshot.fcPrediction.points.length >= 2
-          ? snapshot.fcPrediction.points
-          : [];
+    // Dashed projection line: DTR -> FC -> DE ('ror' only; never for 'baseline'/'waiting')
+    let projPts: Array<{ timeSec: number; bt: number }> = [];
+    let projectionEndLabel: ScopeProjectionLabel | null = null;
+
+    if (snapshot.dtrTarget && snapshot.dtrTarget.points.length >= 2) {
+      projPts = snapshot.dtrTarget.points;
+    } else if (
+      snapshot.state === 'ROASTING' &&
+      snapshot.fcPrediction &&
+      snapshot.fcPrediction.points.length >= 2
+    ) {
+      projPts = snapshot.fcPrediction.points;
+      const lastPt = projPts[projPts.length - 1];
+      projectionEndLabel = {
+        timeSec: lastPt.timeSec,
+        bt: lastPt.bt,
+        text: `~${formatClock(snapshot.fcPrediction.predictedFcSec)}`,
+      };
+    } else if (
+      snapshot.state === 'ROASTING' &&
+      snapshot.dePredictionSource === 'ror' &&
+      snapshot.predictedDeSec !== null &&
+      snapshot.dePredictionPoints.length >= 2
+    ) {
+      projPts = snapshot.dePredictionPoints;
+      const lastPt = projPts[projPts.length - 1];
+      projectionEndLabel = {
+        timeSec: lastPt.timeSec,
+        bt: lastPt.bt,
+        text: `~${formatClock(snapshot.predictedDeSec)}`,
+      };
+    }
+
     const projData = projPts.map((p) => {
       if (p.bt > maxTemp) maxTemp = p.bt;
       return { x: p.timeSec / 60, y: p.bt };
     });
 
-    const yMax = maxTemp > 245 ? 300 : 250;
+    const yMax = maxTemp > 250 ? 300 : 280;
     const xMax = Math.max(
       12,
-      Math.ceil((snapshot.elapsedSec / 60) + 1),
+      Math.ceil(snapshot.elapsedSec / 60 + 1),
       projPts.length > 0
         ? Math.ceil(projPts[projPts.length - 1].timeSec / 60 + 0.5)
         : 0,
@@ -1283,17 +1197,14 @@ export function createLoggerView(
     chart.data.datasets[1].data = rorData;
     chart.data.datasets[2].data = etData;
     chart.data.datasets[3].data = projData;
-    markerState.events = snapshot.events;
-    markerState.projectionEndLabel =
-      !snapshot.dtrTarget &&
-      snapshot.fcPrediction &&
-      snapshot.fcPrediction.points.length >= 2
-        ? {
-            timeSec: snapshot.fcPrediction.points[snapshot.fcPrediction.points.length - 1].timeSec,
-            bt: snapshot.fcPrediction.points[snapshot.fcPrediction.points.length - 1].bt,
-            text: `~${formatClock(snapshot.fcPrediction.predictedFcSec)}`,
-          }
-        : null;
+
+    scopeState.events = snapshot.events;
+    scopeState.phases = snapshot.phases;
+    scopeState.elapsedSec = snapshot.elapsedSec;
+    scopeState.isLiveRoasting = snapshot.state === 'ROASTING';
+    scopeState.currentPoint =
+      snapshot.bt !== null ? { timeSec: snapshot.elapsedSec, bt: snapshot.bt } : null;
+    scopeState.projectionEndLabel = projectionEndLabel;
 
     chart.update('none');
   }

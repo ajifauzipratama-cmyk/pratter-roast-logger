@@ -43,6 +43,16 @@ export interface ProjectionPoint {
   bt: number;
 }
 
+export type DePredictionSource = 'baseline' | 'ror' | 'waiting' | null;
+
+export interface DePrediction {
+  etaDeSec: number | null;
+  predictedDeSec: number | null;
+  targetDeTempC: number;
+  source: Exclude<DePredictionSource, null>;
+  points: ProjectionPoint[];
+}
+
 export interface FcPrediction {
   targetBt: number;
   targetFcTempC: number;
@@ -105,6 +115,12 @@ export interface RoastSnapshot {
   notes: RoastNote[];
   points: RoastPoint[];
   phases: PhaseMetrics;
+  etaDeSec: number | null;
+  predictedDeSec: number | null;
+  targetDeTempC: number;
+  dePredictionSource: DePredictionSource;
+  dePredictionPoints: ProjectionPoint[];
+  dePrediction: DePrediction | null;
   fcPrediction: FcPrediction | null;
   dtrTarget: DtrTargetInfo | null;
   anomaly: RoastAnomaly;
@@ -223,6 +239,9 @@ export class RoastEngine {
   // Semi-auto FC reminder state
   private fcReminderActive = false;
 
+  // Persistent local-history baseline for DE prediction (never cleared on stop/new roast)
+  private baselineDeSec: number | null = null;
+
   // Auto-TP state
   private tpConfirmed = false;
   private tpMinBt = Number.POSITIVE_INFINITY;
@@ -324,6 +343,15 @@ export class RoastEngine {
     if (next.autoEndDelaySec !== undefined) {
       this.options.autoEndDelaySec = clamp(next.autoEndDelaySec, 0, 300);
     }
+  }
+
+  /**
+   * Sets average DE duration (seconds) from recent local LIVE batches.
+   * Deliberately NOT reset on stopRoast(), resetForNewRoast(), or CHARGE.
+   */
+  setBaselineDeSec(sec: number | null): void {
+    this.baselineDeSec =
+      sec !== null && Number.isFinite(sec) && sec > 0 ? round1(sec) : null;
   }
 
   private getEvent(type: RoastEventType): RoastEvent | undefined {
@@ -1031,6 +1059,116 @@ export class RoastEngine {
     };
   }
 
+  private computeDePrediction(): {
+    etaDeSec: number | null;
+    predictedDeSec: number | null;
+    targetDeTempC: number;
+    dePredictionSource: DePredictionSource;
+    dePredictionPoints: ProjectionPoint[];
+    dePrediction: DePrediction | null;
+  } {
+    const targetDeTempC = this.options.autoDryEndTempC;
+    const empty = {
+      etaDeSec: null,
+      predictedDeSec: null,
+      targetDeTempC,
+      dePredictionSource: null as DePredictionSource,
+      dePredictionPoints: [] as ProjectionPoint[],
+      dePrediction: null as DePrediction | null,
+    };
+
+    if (
+      this.state !== 'ROASTING' ||
+      this.getEvent('DRY_END') ||
+      this.getEvent('FC_START')
+    ) {
+      return empty;
+    }
+
+    const tpEv = this.getEvent('TP');
+    const postTp = this.tpConfirmed || Boolean(tpEv);
+    // Clear DE prediction cleanly once BT >= targetDeTempC post-TP so it never overlaps FC prediction.
+    if (postTp && this.lastBt !== null && this.lastBt >= targetDeTempC) {
+      return empty;
+    }
+
+    const baseElapsed = round1(this.elapsedSec);
+    const baselineFallback = () => {
+      if (this.baselineDeSec !== null && this.baselineDeSec > this.elapsedSec) {
+        const predictedDeSec = round1(this.baselineDeSec);
+        const etaDeSec = Math.max(0, Math.round(predictedDeSec - baseElapsed));
+        return {
+          etaDeSec,
+          predictedDeSec,
+          targetDeTempC,
+          dePredictionSource: 'baseline' as const,
+          dePredictionPoints: [] as ProjectionPoint[],
+          dePrediction: {
+            etaDeSec,
+            predictedDeSec,
+            targetDeTempC,
+            source: 'baseline' as const,
+            points: [] as ProjectionPoint[],
+          },
+        };
+      }
+      return {
+        etaDeSec: null,
+        predictedDeSec: null,
+        targetDeTempC,
+        dePredictionSource: 'waiting' as const,
+        dePredictionPoints: [] as ProjectionPoint[],
+        dePrediction: {
+          etaDeSec: null,
+          predictedDeSec: null,
+          targetDeTempC,
+          source: 'waiting' as const,
+          points: [] as ProjectionPoint[],
+        },
+      };
+    };
+
+    // Before TP (descending BT): never extrapolate negative RoR.
+    if (!tpEv) {
+      return baselineFallback();
+    }
+
+    // Post-TP (BT < targetDeTempC): extrapolate only when >= 15s post-TP and RoR >= 2°C/min.
+    if (
+      this.lastBt === null ||
+      this.lastRor === null ||
+      this.elapsedSec - tpEv.timeSec < 15 ||
+      this.lastRor < 2
+    ) {
+      return baselineFallback();
+    }
+
+    const etaDeSec = Math.round(((targetDeTempC - this.lastBt) / this.lastRor) * 60);
+    if (etaDeSec < 0 || etaDeSec > 900) {
+      return baselineFallback();
+    }
+
+    const predictedDeSec = round1(baseElapsed + etaDeSec);
+    const points: ProjectionPoint[] = [
+      { timeSec: baseElapsed, bt: round1(this.lastBt) },
+      { timeSec: predictedDeSec, bt: targetDeTempC },
+    ];
+    return {
+      etaDeSec,
+      predictedDeSec,
+      targetDeTempC,
+      dePredictionSource: 'ror',
+      dePredictionPoints: points,
+      dePrediction: {
+        etaDeSec,
+        predictedDeSec,
+        targetDeTempC,
+        source: 'ror',
+        points,
+      },
+    };
+  }
+
   private computeFcPrediction(): FcPrediction | null {
     if (this.state !== 'ROASTING' || this.getEvent('FC_START')) {
       return null;
@@ -1041,7 +1179,10 @@ export class RoastEngine {
     if (this.lastBt === null || this.lastRor === null) {
       return null;
     }
-    if (this.lastBt < 150 || this.lastRor <= 1.0) {
+    const targetDeTempC = this.options.autoDryEndTempC;
+    const pastDe =
+      Boolean(this.getEvent('DRY_END')) || this.lastBt >= targetDeTempC;
+    if (!pastDe || this.lastRor <= 1.0) {
       return null;
     }
 
@@ -1064,6 +1205,9 @@ export class RoastEngine {
     }
 
     const etaFcSec = Math.max(0, Math.round((deltaBt / this.lastRor) * 60));
+    if (etaFcSec > 1200) {
+      return null;
+    }
     const predictedFcSec = round1(baseElapsed + etaFcSec);
 
     return {
@@ -1232,6 +1376,8 @@ export class RoastEngine {
         e.type === 'DROP',
     );
 
+    const dePred = this.computeDePrediction();
+
     return {
       state: this.state,
       elapsedSec: round1(this.elapsedSec),
@@ -1243,6 +1389,12 @@ export class RoastEngine {
       notes: this.notes.map((n) => ({ ...n })),
       points: this.points.map((p) => ({ ...p })),
       phases: this.computePhases(),
+      etaDeSec: dePred.etaDeSec,
+      predictedDeSec: dePred.predictedDeSec,
+      targetDeTempC: dePred.targetDeTempC,
+      dePredictionSource: dePred.dePredictionSource,
+      dePredictionPoints: dePred.dePredictionPoints,
+      dePrediction: dePred.dePrediction,
       fcPrediction: this.computeFcPrediction(),
       dtrTarget: this.computeDtrTarget(),
       anomaly,

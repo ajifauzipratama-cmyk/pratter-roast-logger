@@ -8,6 +8,7 @@ import {
 } from 'chart.js';
 import {
   calculatePhaseAvgRor,
+  calculatePhaseDurations,
   calculateWeightLossPct,
 } from '../core/batchMath.ts';
 import {
@@ -172,6 +173,36 @@ export function createReportModal(
     metricsGrid.append(box);
   }
 
+  const deltaWrap = document.createElement('div');
+  deltaWrap.className = 'rounded border border-zinc-800 bg-[#0d1117] px-3 py-2 space-y-1.5';
+  const deltaTitle = document.createElement('div');
+  deltaTitle.className = 'text-[10px] font-semibold uppercase tracking-wider text-zinc-400';
+  deltaTitle.textContent = 'Durasi Fase (Delta)';
+  const deltaGrid = document.createElement('div');
+  deltaGrid.className = 'font-mono-tech grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs';
+  const deltaEls: Record<'chgToTp' | 'tpToDe' | 'mid' | 'dev', HTMLDivElement> = {} as Record<
+    'chgToTp' | 'tpToDe' | 'mid' | 'dev',
+    HTMLDivElement
+  >;
+  for (const item of [
+    { key: 'chgToTp' as const, label: 'CHG→TP', color: 'text-sky-300' },
+    { key: 'tpToDe' as const, label: 'TP→DE', color: 'text-emerald-300' },
+    { key: 'mid' as const, label: 'DE→FC', color: 'text-amber-300' },
+    { key: 'dev' as const, label: 'FC→DROP', color: 'text-orange-300' },
+  ]) {
+    const cell = document.createElement('div');
+    const lbl = document.createElement('div');
+    lbl.className = 'text-[10px] text-zinc-400';
+    lbl.textContent = item.label;
+    const val = document.createElement('div');
+    val.className = `text-sm font-bold ${item.color}`;
+    val.textContent = '--';
+    deltaEls[item.key] = val;
+    cell.append(lbl, val);
+    deltaGrid.append(cell);
+  }
+  deltaWrap.append(deltaTitle, deltaGrid);
+
   const avgRorRow = document.createElement('div');
   avgRorRow.className =
     'font-mono-tech flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-[#0d1117] px-3 py-1.5 text-[11px]';
@@ -200,7 +231,7 @@ export function createReportModal(
   eventsList.className = 'font-mono-tech max-h-36 space-y-1 overflow-y-auto text-xs';
   eventsBox.append(eventsTitle, eventsList);
 
-  leftCol.append(metricsGrid, avgRorRow, chartWrap, eventsBox);
+  leftCol.append(metricsGrid, deltaWrap, avgRorRow, chartWrap, eventsBox);
 
   // Right Column: Metadata form + live weight loss
   const form = document.createElement('form');
@@ -709,6 +740,17 @@ export function createReportModal(
           ? `${batch.summary.phases.midPct.toFixed(0)}%`
           : '--'
       }`;
+
+      const durations = calculatePhaseDurations(batch.summary);
+      const fmtDelta = (sec: number | null) => {
+        if (sec === null) return '--';
+        const safe = Math.max(0, Math.round(sec));
+        return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
+      };
+      deltaEls.chgToTp.textContent = fmtDelta(durations.chgToTpSec);
+      deltaEls.tpToDe.textContent = fmtDelta(durations.tpToDeSec);
+      deltaEls.mid.textContent = fmtDelta(durations.midSec);
+      deltaEls.dev.textContent = fmtDelta(durations.devSec);
 
       const avgRor = calculatePhaseAvgRor(batch.summary);
       avgRorValues.textContent = `DRY ${avgRor.dry !== null ? avgRor.dry.toFixed(1) : '--'} · MID ${avgRor.mid !== null ? avgRor.mid.toFixed(1) : '--'} · DEV ${avgRor.dev !== null ? avgRor.dev.toFixed(1) : '--'}`;

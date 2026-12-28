@@ -674,4 +674,102 @@ test('Auto-Drop peak lookback locks true peak (211.4°C @ 09:57) and clears fals
   assert.equal(dropSnap.anomaly, null, 'False CRASH warning on dump slope must be cleared');
 });
 
+// 18. v0.4.1 DE prediction before TP (no negative RoR; baseline vs waiting; survives stop/new roast)
+test('DE prediction before TP ignores negative RoR, uses baseline or waiting, and preserves baseline across stop/new roast', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDryEndEnabled: false,
+    autoDryEndTempC: 150,
+    rorWindowSec: 30,
+  });
+  const t0 = 1_700_000_000_000;
+
+  // Without baseline -> waiting
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  let snap = engine.pushReading({ bt: 185, et: null, timestampMs: t0 + 15_000 });
+  assert.equal(snap.dePredictionSource, 'waiting');
+  assert.equal(snap.predictedDeSec, null);
+  assert.equal(snap.etaDeSec, null);
+  assert.equal(snap.dePredictionPoints.length, 0);
+
+  // With baseline -> uses baselineDeSec without negative RoR extrapolation
+  engine.setBaselineDeSec(249);
+  engine.stopRoast(); // baselineDeSec MUST persist across stopRoast/resetForNewRoast
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 + 100_000 });
+  engine.markCharge();
+  snap = engine.pushReading({ bt: 170, et: null, timestampMs: t0 + 120_000 }); // 20s elapsed, descending
+  assert.equal(snap.dePredictionSource, 'baseline');
+  assert.equal(snap.predictedDeSec, 249);
+  assert.equal(snap.etaDeSec, 229);
+  assert.equal(snap.targetDeTempC, 150);
+  assert.equal(snap.dePredictionPoints.length, 0);
+});
+
+// 19. v0.4.1 DE prediction post-TP (15s + RoR>=2 guard, exact predictedDeSec, clean handoff to FC)
+test('DE prediction post-TP activates RoR extrapolation after 15s and clears when BT >= targetDeTempC', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDryEndEnabled: false,
+    autoDryEndTempC: 150,
+    rorWindowSec: 30,
+  });
+  engine.setBaselineDeSec(250);
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  // Confirm TP around s=6 (106°C)
+  for (let s = 1; s <= 15; s += 1) {
+    const bt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  const tp = engine.getSnapshot().events.find((e) => e.type === 'TP');
+  assert.ok(tp, 'Expected TP event');
+
+  // < 15s after TP: should still fall back to baseline
+  const earlyPostTp = engine.pushReading({
+    bt: 116,
+    et: null,
+    timestampMs: t0 + (tp.timeSec + 10) * 1000,
+  });
+  assert.equal(earlyPostTp.dePredictionSource, 'baseline');
+
+  // Climb past 15s post-TP with steady positive RoR (~12°C/min) while BT < 150°C
+  let bt = 116;
+  let rorSnap = null;
+  for (let s = Math.ceil(tp.timeSec + 11); s <= Math.ceil(tp.timeSec + 45); s += 1) {
+    bt += 12 / 60;
+    rorSnap = engine.pushReading({
+      bt,
+      et: null,
+      timestampMs: t0 + s * 1000,
+    });
+  }
+  assert.ok(rorSnap);
+  assert.equal(rorSnap.dePredictionSource, 'ror');
+  assert.ok(rorSnap.etaDeSec !== null && rorSnap.etaDeSec > 0 && rorSnap.etaDeSec <= 900);
+  assert.equal(
+    rorSnap.predictedDeSec,
+    Math.round((rorSnap.elapsedSec + rorSnap.etaDeSec) * 10) / 10,
+  );
+  assert.equal(rorSnap.dePredictionPoints.length, 2);
+  assert.equal(rorSnap.fcPrediction, null);
+
+  // Reach BT >= 150°C: DE prediction clears to null and FC prediction activates cleanly
+  const fcHandoff = engine.pushReading({
+    bt: 152.5,
+    et: null,
+    timestampMs: t0 + Math.ceil(tp.timeSec + 46) * 1000,
+  });
+  assert.equal(fcHandoff.dePredictionSource, null);
+  assert.equal(fcHandoff.predictedDeSec, null);
+  assert.equal(fcHandoff.etaDeSec, null);
+  assert.ok(fcHandoff.fcPrediction, 'Expected FC prediction to take over once BT >= targetDeTempC');
+  assert.equal(
+    fcHandoff.fcPrediction.predictedFcSec,
+    Math.round((fcHandoff.elapsedSec + fcHandoff.fcPrediction.etaFcSec) * 10) / 10,
+  );
+});
+
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);

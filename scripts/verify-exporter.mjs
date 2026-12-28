@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   calculatePhaseAvgRor,
+  calculatePhaseDurations,
   calculateWeightLossPct,
   createDefaultBatchMetadata,
   generateNextBatchCode,
@@ -157,7 +158,52 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   assert.equal(backupParsed.batches[0].id, b1.id);
 });
 
-test('calculatePhaseAvgRor computes TP->DE, DE->FC, and FC->DROP average RoR (15.4, 9.9, 8.4)', () => {
+test('calculatePhaseDurations computes delta seconds and supports live currentTimeSec & null fallback', () => {
+  const done = calculatePhaseDurations({
+    events: [
+      { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 208.0, et: null },
+      { type: 'TP', label: 'TP', timeSec: 78, bt: 108.8, et: null },
+      { type: 'DRY_END', label: 'DE', timeSec: 240, bt: 150.3, et: null },
+      { type: 'FC_START', label: 'FC', timeSec: 512, bt: 195.0, et: null },
+      { type: 'DROP', label: 'DROP', timeSec: 624, bt: 210.7, et: null },
+    ],
+  });
+  assert.deepEqual(done, {
+    chgToTpSec: 78,
+    tpToDeSec: 162,
+    drySec: 240,
+    midSec: 272,
+    devSec: 112,
+  });
+
+  const live = calculatePhaseDurations(
+    {
+      events: [
+        { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 208.0, et: null },
+        { type: 'TP', label: 'TP', timeSec: 80, bt: 105.0, et: null },
+      ],
+    },
+    140,
+  );
+  assert.deepEqual(live, {
+    chgToTpSec: 80,
+    tpToDeSec: 60,
+    drySec: 140,
+    midSec: null,
+    devSec: null,
+  });
+
+  const empty = calculatePhaseDurations({ events: [] });
+  assert.deepEqual(empty, {
+    chgToTpSec: null,
+    tpToDeSec: null,
+    drySec: null,
+    midSec: null,
+    devSec: null,
+  });
+});
+
+test('calculatePhaseAvgRor computes TP->DE, DE->FC, and FC->DROP average RoR (15.4, 9.9, 8.4) and live currentPoint', () => {
   const result = calculatePhaseAvgRor({
     events: [
       { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 208.0, et: null },
@@ -168,6 +214,18 @@ test('calculatePhaseAvgRor computes TP->DE, DE->FC, and FC->DROP average RoR (15
     ],
   });
   assert.deepEqual(result, { dry: 15.4, mid: 9.9, dev: 8.4 });
+
+  // Live currentPoint when DE is not yet marked
+  const live = calculatePhaseAvgRor(
+    {
+      events: [
+        { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 208.0, et: null },
+        { type: 'TP', label: 'TP', timeSec: 80, bt: 105.0, et: null },
+      ],
+    },
+    { timeSec: 140, bt: 120.0 },
+  );
+  assert.deepEqual(live, { dry: 15, mid: null, dev: null });
 });
 
 test('calculatePhaseAvgRor returns null safely for missing events or non-positive durations', () => {
