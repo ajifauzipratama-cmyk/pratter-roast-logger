@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.4.1-stage4a');
+  assert.equal(parsed.version, 'v0.4.2');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);
@@ -396,9 +396,12 @@ test('Auto-Drop respects autoDropRequireFc and backdates DROP/DTR to peak BT', (
   const blocked = engine.pushReading({ bt: 182, et: null, timestampMs: t0 + 202_000 });
   assert.equal(blocked.state, 'ROASTING');
 
-  // Mark FC at 480s, peak at 600s (209.2°C), dump drop by 602s (201.0°C)
+  // Mark FC at 480s, continuous 1 Hz climb into peak at 600s (209.2°C), dump drop by 602s (201.0°C)
   engine.pushReading({ bt: 195, et: null, timestampMs: t0 + 480_000 });
   engine.markFcStart();
+  engine.pushReading({ bt: 208.6, et: null, timestampMs: t0 + 597_000 });
+  engine.pushReading({ bt: 208.8, et: null, timestampMs: t0 + 598_000 });
+  engine.pushReading({ bt: 209.0, et: null, timestampMs: t0 + 599_000 });
   engine.pushReading({ bt: 209.2, et: null, timestampMs: t0 + 600_000 });
   engine.pushReading({ bt: 207.5, et: null, timestampMs: t0 + 601_000 });
   const dropSnap = engine.pushReading({ bt: 201.0, et: null, timestampMs: t0 + 602_000 });
@@ -770,6 +773,125 @@ test('DE prediction post-TP activates RoR extrapolation after 15s and clears whe
     fcHandoff.fcPrediction.predictedFcSec,
     Math.round((fcHandoff.elapsedSec + fcHandoff.fcPrediction.etaFcSec) * 10) / 10,
   );
+});
+
+// 20. v0.4.2 Disconnect gap (15s): wall-clock timer advances, no false Auto-Drop, gapBefore marked, 15s grace suppresses CRASH/FLICK
+test('Disconnect gap (15s) advances wall-clock timer, marks gapBefore, blocks false Auto-Drop and CRASH/FLICK during grace period', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: true,
+    autoDropRequireFc: true,
+    autoDropMinSec: 180,
+    autoDropDropC: 5.0,
+    autoDropWindowSec: 3,
+    autoDropPeakLookbackSec: 20,
+    autoEndDelaySec: 15,
+    rorWindowSec: 30,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  // Quick TP confirmation
+  for (let s = 1; s <= 15; s += 1) {
+    const bt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  // Climb to FC at 480s
+  for (let s = 440; s <= 480; s += 1) {
+    engine.pushReading({ bt: 188 + (s - 440) * 0.175, et: null, timestampMs: t0 + s * 1000 });
+  }
+  engine.markFcStart();
+
+  // Steady climb to 520s (~201°C)
+  let btBeforeGap = 195;
+  for (let s = 481; s <= 520; s += 1) {
+    btBeforeGap += 9 / 60;
+    engine.pushReading({ bt: btBeforeGap, et: null, timestampMs: t0 + s * 1000 });
+  }
+  const pointsBeforeGap = engine.getFullPoints().length;
+
+  // Simulate 15s USB disconnect gap (no readings, NO 0°C injected)
+  const wallSnap = engine.syncWallClock(t0 + 535_000);
+  assert.equal(wallSnap.state, 'ROASTING');
+  assert.equal(wallSnap.elapsedSec, 535);
+  assert.equal(wallSnap.points.length, pointsBeforeGap);
+  assert.equal(wallSnap.events.some((e) => e.type === 'DROP'), false);
+
+  // Recovery sample arrives 15s later with a 7°C difference relative to pre-gap
+  const recSnap = engine.pushReading({
+    bt: btBeforeGap - 7.0,
+    et: null,
+    timestampMs: t0 + 535_000,
+  });
+  assert.equal(recSnap.state, 'ROASTING', 'Must NOT trigger false Auto-Drop on first recovery reading');
+  assert.equal(recSnap.events.some((e) => e.type === 'DROP'), false);
+  const recoveryPoint = recSnap.points[recSnap.points.length - 1];
+  assert.equal(recoveryPoint.gapBefore, true, 'Recovery point must be flagged gapBefore=true');
+  assert.equal(recSnap.anomaly, null, 'Grace period must suppress CRASH/FLICK on recovery');
+
+  // Verify snapshot export/restore keeps post-gap tracking intact
+  const exported = engine.exportSnapshot();
+  assert.equal(exported.postGapStartTimeSec, 535);
+  assert.equal(exported.recoveryGraceUntilTimeSec, 550);
+  const restoredEngine = new RoastEngine();
+  restoredEngine.restoreSnapshot(exported);
+  const postRestore = restoredEngine.pushReading({
+    bt: btBeforeGap - 7.5,
+    et: null,
+    timestampMs: t0 + 536_000,
+  });
+  assert.equal(postRestore.state, 'ROASTING', 'Must NOT compare pre-gap BT against post-gap BT within autoDropWindowSec');
+  assert.equal(postRestore.anomaly, null, 'Grace period must remain active after snapshot restore');
+
+  // Continue feeding low/flat readings inside grace period (s=537..549) -> CRASH/FLICK stays suppressed
+  for (let s = 537; s <= 549; s += 1) {
+    const graceSnap = restoredEngine.pushReading({
+      bt: btBeforeGap - 7.5 + (s - 536) * 0.01,
+      et: null,
+      timestampMs: t0 + s * 1000,
+    });
+    assert.equal(graceSnap.anomaly, null, `Grace period should suppress anomaly at s=${s}`);
+  }
+});
+
+// 21. v0.4.2 Manual DROP pressed while USB is disconnected uses wall-clock & last valid BT
+test('Manual DROP while disconnected succeeds with wall-clock timeSec and last valid BT', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: true,
+    autoEndDelaySec: 15,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  engine.pushReading({ bt: 150.2, et: null, timestampMs: t0 + 240_000 });
+  engine.markDryEnd();
+  engine.pushReading({ bt: 195.0, et: null, timestampMs: t0 + 480_000 });
+  engine.markFcStart();
+  engine.pushReading({ bt: 208.4, et: null, timestampMs: t0 + 600_000 });
+
+  // Cable disconnected for 12s before operator taps manual DROP
+  const wallDuringDisconnect = engine.syncWallClock(t0 + 612_000);
+  assert.equal(wallDuringDisconnect.elapsedSec, 612);
+  assert.equal(wallDuringDisconnect.bt, 208.4);
+
+  const ok = engine.markDrop(t0 + 612_000);
+  assert.equal(ok, true);
+  const afterDrop = engine.getSnapshot();
+  assert.equal(afterDrop.state, 'COOLING');
+  const dropEv = afterDrop.events.find((e) => e.type === 'DROP');
+  assert.ok(dropEv);
+  assert.equal(dropEv.source, 'manual');
+  assert.equal(dropEv.timeSec, 612);
+  assert.equal(dropEv.bt, 208.4);
+
+  // Cooling finishes via wall-clock even with no further USB packets
+  const finished = engine.syncWallClock(t0 + 627_000);
+  assert.equal(finished.state, 'FINISHED');
+  assert.equal(finished.coolingRemainingSec, 0);
+  assert.equal(finished.lastAutoEvent?.type, 'COOL_END');
 });
 
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);

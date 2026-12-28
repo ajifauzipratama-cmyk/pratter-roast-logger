@@ -164,7 +164,7 @@ export function createSettingsModal(
   const etToggle = createToggleRow(
     'cfg-enable-et',
     'Sensor ET Aktif (dual-sensor)',
-    'Matikan untuk Pratter Basic single-sensor BT agar polling ET tidak timeout.',
+    'Matikan untuk konfigurasi single-sensor BT agar polling ET tidak timeout.',
   );
 
   const dtrWrap = document.createElement('div');
@@ -461,7 +461,7 @@ export function createSettingsModal(
   const aboutTitle = document.createElement('h3');
   aboutTitle.className =
     'text-xs font-semibold uppercase tracking-wider text-zinc-300';
-  aboutTitle.textContent = 'Tentang & Keamanan · v0.4.1-stage4a';
+  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.4.2';
 
   const safetyText = document.createElement('p');
   safetyText.className = 'leading-relaxed text-zinc-300';
@@ -588,7 +588,7 @@ export function createSettingsModal(
     const id = presetSelect.value as PresetId;
     if (id !== 'custom') {
       const next = getPresetConfig(id, {
-        ...(activeSnapshot ?? getPresetConfig('pratter-basic-autonics')),
+        ...(activeSnapshot ?? getPresetConfig('generic-modbus-pid')),
         targetDtrPct: Number(targetDtrInput.value) || 18,
         rorWindowSec: Number(rorWindowSelect.value) === 60 ? 60 : 30,
         audioAlertEnabled: audioToggle.input.checked,

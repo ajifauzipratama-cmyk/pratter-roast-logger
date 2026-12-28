@@ -104,6 +104,7 @@ function badgeClassForState(state: ConnectionState): string {
     case 'CONNECTED':
       return 'font-mono-tech rounded border border-cyan-500/50 bg-cyan-950/70 px-2.5 py-0.5 text-xs font-bold text-cyan-300';
     case 'CONNECTING':
+    case 'RECONNECTING':
       return 'font-mono-tech rounded border border-amber-500/50 bg-amber-950/70 px-2.5 py-0.5 text-xs font-bold text-amber-300';
     case 'DISCONNECTED':
       return 'font-mono-tech rounded border border-zinc-600 bg-zinc-900 px-2.5 py-0.5 text-xs font-bold text-zinc-300';

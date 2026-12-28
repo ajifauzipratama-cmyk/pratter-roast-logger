@@ -192,7 +192,7 @@ export class MockSerialClient {
 
   private setState(next: ConnectionState): void {
     this.state = next;
-    this.callbacks.onStateChange?.(next, next === 'DISCONNECTED' ? null : 'mock-pratter');
+    this.callbacks.onStateChange?.(next, next === 'DISCONNECTED' ? null : 'mock-roaster');
   }
 
   private log(direction: 'TX' | 'RX' | 'ERR' | 'SYS', text: string): void {

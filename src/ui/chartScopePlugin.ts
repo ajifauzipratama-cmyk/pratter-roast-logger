@@ -120,7 +120,7 @@ export function createChartScopePlugin(
   state: ChartScopePluginState,
 ): Plugin<'line'> {
   return {
-    id: 'pratterChartScope',
+    id: 'roastStudioChartScope',
     beforeDatasetsDraw(chart) {
       const { ctx, chartArea, scales, width, height } = chart;
       const palette = getScopePalette(state.theme);

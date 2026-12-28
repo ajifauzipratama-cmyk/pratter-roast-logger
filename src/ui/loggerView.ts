@@ -186,6 +186,13 @@ export function createLoggerView(
   connectUsbShortcutBtn.textContent = 'Hubungkan USB';
   connectUsbShortcutBtn.addEventListener('click', () => handlers.onOpenDiagnostics());
 
+  const reconnectHeaderBtn = document.createElement('button');
+  reconnectHeaderBtn.type = 'button';
+  reconnectHeaderBtn.className =
+    'hidden cursor-pointer rounded-md border border-red-500/70 bg-amber-500 px-2.5 py-1 text-xs font-bold text-zinc-950 transition hover:bg-amber-400';
+  reconnectHeaderBtn.textContent = 'Sambung Ulang';
+  reconnectHeaderBtn.addEventListener('click', () => handlers.onReconnect());
+
   const versionTag = document.createElement('span');
   versionTag.className =
     'font-mono-tech theme-text-muted hidden text-[11px] xl:inline';
@@ -197,6 +204,7 @@ export function createLoggerView(
     pourBeansBtn,
     coolingPill,
     connectUsbShortcutBtn,
+    reconnectHeaderBtn,
     versionTag,
   );
 
@@ -299,7 +307,7 @@ export function createLoggerView(
   reconnectBtn.type = 'button';
   reconnectBtn.className =
     'cursor-pointer rounded bg-amber-500 px-3 py-1 text-xs font-bold text-zinc-950 hover:bg-amber-400';
-  reconnectBtn.textContent = 'Reconnect';
+  reconnectBtn.textContent = 'Sambung Ulang';
   reconnectBtn.addEventListener('click', () => handlers.onReconnect());
 
   errorBanner.append(errorText, reconnectBtn);
@@ -658,7 +666,7 @@ export function createLoggerView(
       datasets: [
         {
           label: 'BT (°C)',
-          data: [] as Array<{ x: number; y: number }>,
+          data: [] as Array<{ x: number; y: number | null }>,
           yAxisID: 'y',
           borderColor: '#38BDF8',
           backgroundColor: '#38BDF8',
@@ -667,11 +675,12 @@ export function createLoggerView(
           pointHitRadius: 14,
           pointHoverRadius: 4,
           tension: 0.2,
+          spanGaps: false,
           parsing: false,
         },
         {
           label: 'ΔBT (RoR)',
-          data: [] as Array<{ x: number; y: number }>,
+          data: [] as Array<{ x: number; y: number | null }>,
           yAxisID: 'yRor',
           borderColor: '#F59E0B',
           backgroundColor: '#F59E0B',
@@ -680,11 +689,12 @@ export function createLoggerView(
           pointHitRadius: 14,
           pointHoverRadius: 4,
           tension: 0.25,
+          spanGaps: false,
           parsing: false,
         },
         {
           label: 'ET (°C)',
-          data: [] as Array<{ x: number; y: number }>,
+          data: [] as Array<{ x: number; y: number | null }>,
           yAxisID: 'y',
           borderColor: '#F87171',
           backgroundColor: '#F87171',
@@ -693,6 +703,7 @@ export function createLoggerView(
           pointHitRadius: 14,
           pointHoverRadius: 4,
           tension: 0.2,
+          spanGaps: false,
           hidden: !enableEt,
           parsing: false,
         },
@@ -906,7 +917,23 @@ export function createLoggerView(
 
     sourceBtn.disabled = roastState === 'ROASTING' || roastState === 'COOLING';
 
-    if (errorMessage) {
+    const isLiveDisconnected =
+      mode === 'LIVE' &&
+      (connectionState === 'RECONNECTING' ||
+        errorMessage !== null ||
+        (connectionState === 'DISCONNECTED' &&
+          (roastState === 'ROASTING' || roastState === 'COOLING')));
+
+    if (isLiveDisconnected) {
+      sourceBtn.textContent = '• TERPUTUS';
+      sourceBtn.className =
+        'font-mono-tech cursor-pointer rounded-md border border-red-500/70 bg-red-950/75 px-2.5 py-1 text-xs font-bold tracking-wide text-red-200 disabled:cursor-not-allowed disabled:opacity-85';
+      errorText.textContent =
+        errorMessage ??
+        'Koneksi USB terputus — mencoba sambung ulang otomatis...';
+      errorBanner.classList.remove('hidden');
+      errorBanner.classList.add('flex');
+    } else if (errorMessage) {
       sourceBtn.textContent = '⚠ ERROR';
       sourceBtn.className =
         'font-mono-tech cursor-pointer rounded-md border border-red-500/70 bg-red-950/70 px-2.5 py-1 text-xs font-bold tracking-wide text-red-200 disabled:cursor-not-allowed disabled:opacity-80';
@@ -951,9 +978,12 @@ export function createLoggerView(
       mode === 'MOCK' && roastState === 'IDLE' && autoChargeEnabled;
     pourBeansBtn.classList.toggle('hidden', !showPourBtn);
 
-    // Quick shortcut button to connect USB when LIVE & disconnected
+    // Quick 1-tap "Sambung Ulang" button in header when LIVE connection drops
+    reconnectHeaderBtn.classList.toggle('hidden', !isLiveDisconnected);
+
+    // Quick shortcut button to connect USB when LIVE & disconnected initially
     const showUsbShortcut =
-      mode === 'LIVE' && connectionState === 'DISCONNECTED';
+      mode === 'LIVE' && connectionState === 'DISCONNECTED' && !isLiveDisconnected;
     connectUsbShortcutBtn.classList.toggle('hidden', !showUsbShortcut);
   }
 
@@ -1121,12 +1151,24 @@ export function createLoggerView(
     }
 
     // Update Chart.js datasets efficiently (no animation)
-    const btData: Array<{ x: number; y: number }> = [];
-    const rorData: Array<{ x: number; y: number }> = [];
-    const etData: Array<{ x: number; y: number }> = [];
+    // Null gaps are injected strictly at the Chart.js layer so stored RoastPoint records stay clean.
+    const btData: Array<{ x: number; y: number | null }> = [];
+    const rorData: Array<{ x: number; y: number | null }> = [];
+    const etData: Array<{ x: number; y: number | null }> = [];
     let maxTemp = 240;
 
+    let prevPt: (typeof snapshot.points)[number] | null = null;
     for (const pt of snapshot.points) {
+      const isGap =
+        Boolean(pt.gapBefore) || (prevPt !== null && pt.timeSec - prevPt.timeSec > 3.5);
+      if (isGap && prevPt !== null) {
+        const gapX = (prevPt.timeSec + 0.05) / 60;
+        btData.push({ x: gapX, y: null });
+        rorData.push({ x: gapX, y: null });
+        if (enableEt) {
+          etData.push({ x: gapX, y: null });
+        }
+      }
       const min = pt.timeSec / 60;
       btData.push({ x: min, y: pt.bt });
       if (pt.bt > maxTemp) maxTemp = pt.bt;
@@ -1137,6 +1179,7 @@ export function createLoggerView(
         etData.push({ x: min, y: pt.et });
         if (pt.et > maxTemp) maxTemp = pt.et;
       }
+      prevPt = pt;
     }
 
     // Dashed projection line: DTR -> FC -> DE ('ror' only; never for 'baseline'/'waiting')

@@ -60,7 +60,7 @@ import {
 import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.4.1-stage4a';
+const APP_VERSION = 'v0.4.2';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
 const DRAFT_SAVE_INTERVAL_MS = 5000;
 
@@ -156,6 +156,7 @@ let currentFinishedBatchId: string | null = null;
 let finalizingBatch = false;
 let draftWriteInFlight = false;
 let lastDraftSaveMs = 0;
+let lastLiveReadingWallMs = 0;
 let memoryFallbackWarned = false;
 
 const audioAlert = new AudioAlertManager(currentConfig.audioAlertEnabled);
@@ -400,6 +401,15 @@ function handleReadingFromSource(
     return;
   }
 
+  if (origin === 'LIVE') {
+    lastLiveReadingWallMs = Date.now();
+    if (lastLiveError !== null) {
+      lastLiveError = null;
+      audioAlert.resetUsbDisconnectAlert();
+      syncSourceStatus();
+    }
+  }
+
   const timestampMs = reading.timestamp.getTime();
   const snapshot = roastEngine.pushReading({
     bt: reading.bt,
@@ -442,7 +452,10 @@ const serialClient = new ModbusSerialClient(currentConfig, {
   onStateChange(state, activeDeviceId) {
     liveState = state;
     diagView.setConnectionState(state, activeDeviceId);
-    if (state === 'DISCONNECTED') {
+    if (state === 'CONNECTED' || state === 'POLLING') {
+      audioAlert.resetUsbDisconnectAlert();
+      lastLiveError = null;
+    } else if (state === 'DISCONNECTED') {
       diagView.setReading(null);
     }
     syncKeepAwakePolicy();
@@ -463,6 +476,13 @@ const serialClient = new ModbusSerialClient(currentConfig, {
     if (message) {
       loggerView.showToast(message, 'error');
     }
+  },
+  onConnectionLost() {
+    audioAlert.notifyUsbDisconnected();
+    loggerView.showToast(
+      'Koneksi USB terputus — mencoba sambung ulang otomatis...',
+      'warn',
+    );
   },
 });
 
@@ -615,6 +635,9 @@ function switchSourceMode(): void {
   }
 
   if (sourceMode === 'LIVE') {
+    serialClient.cancelAutoReconnect();
+    audioAlert.resetUsbDisconnectAlert();
+    lastLiveError = null;
     sourceMode = 'MOCK';
     mockSerial.resetToPreheat();
     mockSerial.startPolling();
@@ -695,13 +718,14 @@ const loggerView = createLoggerView(loggerContainer, {
       })();
     },
     onReconnect() {
+      audioAlert.unlock();
       void (async () => {
         try {
           await serialClient.reconnect(undefined, true);
-          loggerView.showToast('Reconnect berhasil!', 'info');
+          loggerView.showToast('Sambung ulang berhasil!', 'info');
         } catch (err) {
           const info = getErrorInfo(err);
-          loggerView.showToast(`Reconnect gagal: ${info.message}`, 'error');
+          loggerView.showToast(`Sambung ulang gagal: ${info.message}`, 'error');
         }
       })();
     },
@@ -751,7 +775,7 @@ const loggerView = createLoggerView(loggerContainer, {
           break;
         }
         case 'DROP':
-          if (roastEngine.markDrop()) {
+          if (roastEngine.markDrop(sourceMode === 'LIVE' ? Date.now() : undefined)) {
             const after = roastEngine.getSnapshot();
             loggerView.showToast(
               after.state === 'COOLING'
@@ -859,6 +883,9 @@ const diagView = createDiagnosticView(diagContainer, {
       void connectDevice(device);
     },
     onDisconnectDevice() {
+      serialClient.cancelAutoReconnect();
+      audioAlert.resetUsbDisconnectAlert();
+      lastLiveError = null;
       void serialClient.disconnect('Tombol Disconnect');
     },
     onTogglePolling() {
@@ -1130,6 +1157,25 @@ loggerView.setSnapshot(roastEngine.getSnapshot());
 syncSourceStatus();
 void refreshBaselineDeFromHistory();
 void checkCrashRecovery();
+
+// Wall-clock ticker: keeps ROASTING timer and COOLING countdown moving if USB drops.
+setInterval(() => {
+  if (sourceMode !== 'LIVE') {
+    return;
+  }
+  const current = roastEngine.getSnapshot();
+  if (current.state !== 'ROASTING' && current.state !== 'COOLING') {
+    return;
+  }
+  if (Date.now() - lastLiveReadingWallMs < 1200) {
+    return;
+  }
+  const snap = roastEngine.syncWallClock(Date.now());
+  loggerView.setSnapshot(snap);
+  if (snap.state === 'FINISHED') {
+    void finalizeAndOpenReport(true);
+  }
+}, 1000);
 
 diagView.appendSystemLog(
   `Inisialisasi ${APP_VERSION} selesai | platform=${Capacitor.getPlatform()} | mode=${sourceMode} | ${currentConfig.enableEt ? 'BT+ET' : 'Single-Sensor BT'}`,

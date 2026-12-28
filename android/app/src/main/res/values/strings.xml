@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Pratter Roast Logger</string>
-    <string name="title_activity_main">Pratter Roast Logger</string>
-    <string name="package_name">com.roastlogger.pratter</string>
-    <string name="custom_url_scheme">com.roastlogger.pratter</string>
+    <string name="app_name">Roast Studio</string>
+    <string name="title_activity_main">Roast Studio</string>
+    <string name="package_name">com.roaststudio.logger</string>
+    <string name="custom_url_scheme">com.roaststudio.logger</string>
 </resources>

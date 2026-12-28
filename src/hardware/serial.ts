@@ -15,7 +15,8 @@ export type ConnectionState =
   | 'DISCONNECTED'
   | 'CONNECTING'
   | 'CONNECTED'
-  | 'POLLING';
+  | 'POLLING'
+  | 'RECONNECTING';
 
 export type LogDirection = 'TX' | 'RX' | 'ERR' | 'SYS';
 
@@ -48,6 +49,7 @@ export interface SerialClientCallbacks {
   onCounters?: (counters: DiagnosticCounters) => void;
   onLog?: (entry: HexLogEntry) => void;
   onError?: (message: string | null) => void;
+  onConnectionLost?: (reason: string) => void;
 }
 
 interface PendingRequest {
@@ -73,6 +75,8 @@ class RequestCancelledError extends Error {
     this.name = 'RequestCancelledError';
   }
 }
+
+const AUTO_RECONNECT_INTERVAL_MS = 2800;
 
 function formatLogTimestamp(date = new Date()): string {
   const hh = String(date.getHours()).padStart(2, '0');
@@ -124,6 +128,12 @@ export class ModbusSerialClient {
   private sessionToken = 0;
   private consecutiveFailures = 0;
   private errorBannerActive = false;
+
+  // Auto-reconnect state (only active after an established LIVE connection drops)
+  private autoReconnectEnabled = false;
+  private reconnectTimerId: ReturnType<typeof setTimeout> | null = null;
+  private reconnectInFlight = false;
+  private disconnectAlerted = false;
 
   private counters: DiagnosticCounters = {
     tx: 0,
@@ -199,6 +209,120 @@ export class ModbusSerialClient {
       direction,
       text,
     });
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimerId !== null) {
+      clearTimeout(this.reconnectTimerId);
+      this.reconnectTimerId = null;
+    }
+  }
+
+  private scheduleAutoReconnect(): void {
+    this.clearReconnectTimer();
+    if (!this.autoReconnectEnabled || this.state !== 'RECONNECTING') {
+      return;
+    }
+    this.reconnectTimerId = setTimeout(() => {
+      this.reconnectTimerId = null;
+      void this.tryAutoReconnect();
+    }, AUTO_RECONNECT_INTERVAL_MS);
+  }
+
+  /**
+   * Stops background auto-reconnect immediately (e.g. manual Disconnect or switching to MOCK).
+   */
+  cancelAutoReconnect(): void {
+    this.autoReconnectEnabled = false;
+    this.disconnectAlerted = false;
+    this.clearReconnectTimer();
+    if (this.state === 'RECONNECTING') {
+      this.notifyError(null);
+      this.setState('DISCONNECTED');
+      this.log('SYS', 'Auto-reconnect dibatalkan.');
+    }
+  }
+
+  private async enterReconnecting(reason: string): Promise<void> {
+    if (this.state === 'RECONNECTING') {
+      return;
+    }
+
+    this.sessionToken += 1;
+    this.pollingActive = false;
+    this.cycleInFlight = false;
+    this.consecutiveFailures = 0;
+
+    if (this.pollTimerId !== null) {
+      clearTimeout(this.pollTimerId);
+      this.pollTimerId = null;
+    }
+    this.cancelDelay();
+    this.cancelPending(reason);
+    await this.cleanupHardware();
+
+    if (!this.autoReconnectEnabled) {
+      this.setState('DISCONNECTED');
+      return;
+    }
+
+    this.notifyError(`${reason} Mencoba sambung ulang otomatis...`);
+    this.setState('RECONNECTING');
+    this.log('ERR', `Koneksi terputus (${reason}) — memasuki mode RECONNECTING.`);
+
+    if (!this.disconnectAlerted) {
+      this.disconnectAlerted = true;
+      this.callbacks.onConnectionLost?.(reason);
+    }
+
+    this.scheduleAutoReconnect();
+  }
+
+  /**
+   * Background silent reconnect attempt.
+   * Uses recursive setTimeout + `reconnectInFlight` guard (never setInterval).
+   * NEVER calls requestPermission() here to prevent Android permission popup spam.
+   */
+  private async tryAutoReconnect(): Promise<void> {
+    if (
+      !this.autoReconnectEnabled ||
+      this.state !== 'RECONNECTING' ||
+      this.reconnectInFlight
+    ) {
+      return;
+    }
+
+    this.reconnectInFlight = true;
+    try {
+      const result = await UsbSerial.listDevices();
+      const devices = Array.isArray(result?.devices) ? result.devices : [];
+      const target =
+        devices.find((d) => d.deviceId === this.lastDeviceId && d.hasPermission) ??
+        devices.find((d) => d.hasPermission) ??
+        null;
+
+      if (!target) {
+        return;
+      }
+
+      if (!this.autoReconnectEnabled || this.state !== 'RECONNECTING') {
+        return;
+      }
+
+      this.log('SYS', `Auto-reconnect mencoba ${target.deviceId}...`);
+      const ok = await this.openPortSequence(target.deviceId);
+      if (ok && this.activePortId) {
+        this.disconnectAlerted = false;
+        this.startPolling();
+      }
+    } catch (err) {
+      this.log('SYS', `Auto-reconnect belum berhasil: ${getErrorText(err)}`);
+    } finally {
+      this.reconnectInFlight = false;
+      if (this.autoReconnectEnabled && this.state === 'RECONNECTING') {
+        this.scheduleAutoReconnect();
+      }
+    }
   }
 
   private cancelDelay(): void {
@@ -294,8 +418,12 @@ export class ModbusSerialClient {
       }
       const msg = `Serial error (port=${portId}): ${event.message}`;
       this.log('ERR', msg);
-      this.notifyError(msg);
-      void this.disconnect('Serial error', true);
+      if (this.autoReconnectEnabled) {
+        void this.enterReconnecting(msg);
+      } else {
+        this.notifyError(msg);
+        void this.disconnect('Serial error', true);
+      }
     });
 
     const detachedHandle = await UsbSerial.addListener('detached', (event) => {
@@ -304,8 +432,12 @@ export class ModbusSerialClient {
       }
       const msg = `Perangkat USB dicabut (deviceId=${deviceId}).`;
       this.log('ERR', msg);
-      this.notifyError(msg);
-      void this.disconnect('Perangkat USB dicabut', true);
+      if (this.autoReconnectEnabled) {
+        void this.enterReconnecting(msg);
+      } else {
+        this.notifyError(msg);
+        void this.disconnect('Perangkat USB dicabut', true);
+      }
     });
 
     this.listeners = [dataHandle, errorHandle, detachedHandle];
@@ -333,93 +465,122 @@ export class ModbusSerialClient {
     });
   }
 
-  async connect(deviceId: string): Promise<void> {
-    if (this.state !== 'DISCONNECTED') {
-      await this.disconnect('Reconnect diminta', true);
-    }
-
+  private async openPortSequence(deviceId: string): Promise<boolean> {
     this.sessionToken += 1;
     const token = this.sessionToken;
     this.consecutiveFailures = 0;
     this.lastDeviceId = deviceId;
+
+    const { portId } = await UsbSerial.open({ deviceId, portNum: 0 });
+    if (token !== this.sessionToken) {
+      await UsbSerial.close({ portId }).catch(() => undefined);
+      return false;
+    }
+
+    this.activeDeviceId = deviceId;
+    this.activePortId = portId;
+
+    await this.applySerialParameters(portId, this.config);
+    if (token !== this.sessionToken) {
+      await this.cleanupHardware();
+      return false;
+    }
+
+    await this.attachListeners(portId, deviceId);
+    if (token !== this.sessionToken) {
+      await this.cleanupHardware();
+      return false;
+    }
+
+    await UsbSerial.startReading({ portId });
+    if (token !== this.sessionToken) {
+      await this.cleanupHardware();
+      return false;
+    }
+
+    this.rxBuffer = [];
+    this.autoReconnectEnabled = true;
+    this.disconnectAlerted = false;
+    this.notifyError(null);
+    this.setState('CONNECTED');
+    this.log(
+      'SYS',
+      `Terhubung: portId=${portId} | ${formatSerialLine(this.config)}`,
+    );
+    return true;
+  }
+
+  async connect(deviceId: string): Promise<void> {
+    this.clearReconnectTimer();
+    if (this.state !== 'DISCONNECTED' && this.state !== 'RECONNECTING') {
+      await this.disconnect('Reconnect diminta', true);
+    }
+
     this.setState('CONNECTING');
     this.log('SYS', `Membuka port USB ${deviceId} (portNum=0)...`);
 
     try {
-      const { portId } = await UsbSerial.open({ deviceId, portNum: 0 });
-      if (token !== this.sessionToken) {
-        await UsbSerial.close({ portId }).catch(() => undefined);
-        return;
-      }
-
-      this.activeDeviceId = deviceId;
-      this.activePortId = portId;
-
-      await this.applySerialParameters(portId, this.config);
-      if (token !== this.sessionToken) {
-        await this.disconnect('Connect dibatalkan', true);
-        return;
-      }
-
-      await this.attachListeners(portId, deviceId);
-      if (token !== this.sessionToken) {
-        await this.disconnect('Connect dibatalkan', true);
-        return;
-      }
-
-      await UsbSerial.startReading({ portId });
-      if (token !== this.sessionToken) {
-        await this.disconnect('Connect dibatalkan', true);
-        return;
-      }
-
-      this.rxBuffer = [];
-      this.notifyError(null);
-      this.setState('CONNECTED');
-      this.log(
-        'SYS',
-        `Terhubung: portId=${portId} | ${formatSerialLine(this.config)}`,
-      );
+      await this.openPortSequence(deviceId);
     } catch (err) {
       const msg = `Gagal connect: ${getErrorText(err)}`;
       this.log('ERR', msg);
       this.notifyError(msg);
       await this.cleanupHardware();
+      // Initial connect failure MUST stay DISCONNECTED (never enter RECONNECTING).
+      this.autoReconnectEnabled = false;
       this.setState('DISCONNECTED');
       throw err;
     }
   }
 
   /**
-   * Reconnects to the active/last known USB device (or first permitted adapter)
-   * without resetting the active roast session or chart data.
+   * Manual 1-tap reconnect triggered by the user ("Sambung Ulang").
+   * Cancels queued background retry timers and requests USB permission once if needed.
    */
   async reconnect(fallbackDeviceId?: string, resumePolling = true): Promise<void> {
-    let targetId = this.activeDeviceId ?? this.lastDeviceId ?? fallbackDeviceId ?? null;
+    this.clearReconnectTimer();
 
-    if (!targetId) {
-      try {
-        const result = await UsbSerial.listDevices();
-        const permitted = result.devices.find((d) => d.hasPermission);
-        if (permitted) {
-          targetId = permitted.deviceId;
-        }
-      } catch (err) {
-        const msg = `Reconnect gagal memindai USB: ${getErrorText(err)}`;
+    let targetId: string | null = null;
+    try {
+      const result = await UsbSerial.listDevices();
+      const devices = Array.isArray(result?.devices) ? result.devices : [];
+      const preferredId = this.activeDeviceId ?? this.lastDeviceId ?? fallbackDeviceId ?? null;
+      const chosen =
+        (preferredId ? devices.find((d) => d.deviceId === preferredId) : undefined) ??
+        devices.find((d) => d.hasPermission) ??
+        devices[0] ??
+        null;
+
+      if (!chosen) {
+        const msg = 'Tidak ada perangkat USB terdeteksi untuk Sambung Ulang.';
         this.log('ERR', msg);
         this.notifyError(msg);
-        throw err;
+        throw new Error(msg);
       }
-    }
 
-    if (!targetId) {
-      const msg = 'Tidak ada perangkat USB berizin untuk Reconnect.';
+      if (!chosen.hasPermission) {
+        this.log('SYS', `Meminta izin USB untuk ${chosen.deviceId}...`);
+        const perm = await UsbSerial.requestPermission({ deviceId: chosen.deviceId });
+        if (!perm.granted) {
+          const msg = 'Izin USB ditolak oleh pengguna.';
+          this.log('ERR', msg);
+          this.notifyError(msg);
+          throw new Error(msg);
+        }
+      }
+
+      targetId = chosen.deviceId;
+    } catch (err) {
+      const msg = `Sambung ulang gagal: ${getErrorText(err)}`;
       this.log('ERR', msg);
       this.notifyError(msg);
-      throw new Error(msg);
+      if (this.autoReconnectEnabled && this.state === 'RECONNECTING') {
+        this.scheduleAutoReconnect();
+      }
+      throw err;
     }
 
-    this.log('SYS', `Mencoba Reconnect ke ${targetId}...`);
+    this.log('SYS', `Mencoba Sambung Ulang ke ${targetId}...`);
     await this.connect(targetId);
     if (resumePolling && this.activePortId) {
       this.startPolling();
@@ -454,6 +615,10 @@ export class ModbusSerialClient {
       this.activePortId !== null ||
       this.pollingActive;
 
+    this.autoReconnectEnabled = false;
+    this.disconnectAlerted = false;
+    this.clearReconnectTimer();
+
     this.sessionToken += 1;
     this.pollingActive = false;
     this.cycleInFlight = false;
@@ -486,6 +651,8 @@ export class ModbusSerialClient {
       return;
     }
 
+    this.autoReconnectEnabled = true;
+    this.disconnectAlerted = false;
     this.consecutiveFailures = 0;
     this.pollingActive = true;
     this.setState('POLLING');
@@ -774,7 +941,9 @@ export class ModbusSerialClient {
 
       if (gotAnyValid && token === this.sessionToken && this.pollingActive) {
         this.consecutiveFailures = 0;
+        this.disconnectAlerted = false;
         this.notifyError(null);
+        // Never emit 0°C on failure — only emit verified valid readings here.
         this.callbacks.onReading?.({
           bt: btRaw !== null ? rawToTemperature(btRaw, cfg.divider) : null,
           et:
@@ -788,9 +957,10 @@ export class ModbusSerialClient {
       } else if (token === this.sessionToken && this.pollingActive) {
         this.consecutiveFailures += 1;
         if (this.consecutiveFailures >= 3) {
-          this.notifyError(
-            `Komunikasi Modbus bermasalah (${this.consecutiveFailures} siklus gagal beruntun). Cek kabel RS485 atau klik Reconnect.`,
+          void this.enterReconnecting(
+            `Komunikasi Modbus terputus (${this.consecutiveFailures} siklus gagal beruntun).`,
           );
+          return;
         }
       }
     } catch (err) {

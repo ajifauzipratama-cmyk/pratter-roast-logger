@@ -36,6 +36,7 @@ export interface RoastPoint {
   bt: number;
   et: number | null;
   ror: number | null;
+  gapBefore?: boolean;
 }
 
 export interface ProjectionPoint {
@@ -180,6 +181,8 @@ export interface RoastEngineSnapshot {
   tpRiseCount: number;
   postFcPeakRor: number | null;
   postFcHasDeclined: boolean;
+  postGapStartTimeSec?: number | null;
+  recoveryGraceUntilTimeSec?: number | null;
   options: RoastEngineOptions;
 }
 
@@ -256,6 +259,10 @@ export class RoastEngine {
   private flickStartTimeSec: number | null = null;
   private flickStartRor: number | null = null;
   private prevPostFcRor: number | null = null;
+
+  // USB gap & grace period trackers (prevent false Auto-Drop/CRASH/FLICK across disconnect gaps)
+  private postGapStartTimeSec: number | null = null;
+  private recoveryGraceUntilTimeSec: number | null = null;
 
   constructor(options: Partial<RoastEngineOptions> = {}) {
     this.options = {
@@ -396,6 +403,7 @@ export class RoastEngine {
     timestampMs: number;
   }): RoastSnapshot {
     const { bt, et, timestampMs } = reading;
+    const prevTimestampMs = this.lastTimestampMs;
     const prevBt = this.lastBt;
     this.lastTimestampMs = timestampMs;
     this.lastBt = bt;
@@ -421,6 +429,20 @@ export class RoastEngine {
       const timeSec = Math.max(0, (timestampMs - this.chargeTimestampMs) / 1000);
       this.elapsedSec = timeSec;
 
+      const isGap =
+        prevTimestampMs !== null &&
+        this.points.length > 0 &&
+        (timestampMs - prevTimestampMs) / 1000 > 3.0;
+
+      if (isGap) {
+        this.postGapStartTimeSec = timeSec;
+        this.recoveryGraceUntilTimeSec = timeSec + 15;
+        this.rawRorHistory = [];
+        this.flickStartTimeSec = null;
+        this.flickStartRor = null;
+        this.prevPostFcRor = null;
+      }
+
       const ror = this.computeSmoothedRor(timeSec, bt);
       this.lastRor = ror;
 
@@ -429,6 +451,7 @@ export class RoastEngine {
         bt: round1(bt),
         et: this.lastEt !== null ? round1(this.lastEt) : null,
         ror: ror !== null ? round1(ror) : null,
+        ...(isGap ? { gapBefore: true } : {}),
       });
 
       this.updateAutoTp(timeSec, bt, this.lastEt);
@@ -592,6 +615,8 @@ export class RoastEngine {
     this.notes = [];
     this.resetTpTracker();
     this.resetPostFcTrackers();
+    this.postGapStartTimeSec = null;
+    this.recoveryGraceUntilTimeSec = null;
 
     this.events = [
       {
@@ -643,11 +668,20 @@ export class RoastEngine {
       return null;
     }
 
+    // Never compare pre-gap BT against post-gap BT (prevents false Auto-Drop on USB reconnect).
+    const minSampleTime = this.postGapStartTimeSec ?? 0;
+    if (
+      this.postGapStartTimeSec !== null &&
+      currentTimeSec - this.postGapStartTimeSec < this.options.autoDropWindowSec
+    ) {
+      return null;
+    }
+
     // Step A: Trigger check using short autoDropWindowSec
     let windowPeak: RoastPoint | null = null;
     for (let i = 0; i < this.points.length; i += 1) {
       const pt = this.points[i];
-      if (pt.timeSec >= currentTimeSec) {
+      if (pt.timeSec < minSampleTime || pt.timeSec >= currentTimeSec) {
         continue;
       }
       if (currentTimeSec - pt.timeSec <= this.options.autoDropWindowSec) {
@@ -662,11 +696,12 @@ export class RoastEngine {
     }
 
     // Step B: Look back up to autoDropPeakLookbackSec to locate true highest BT peak
-    // (never before FC_START if recorded, or before TP).
+    // (never before FC_START if recorded, TP, or postGapStartTimeSec).
     const fcEv = this.getEvent('FC_START');
     const tpEv = this.getEvent('TP');
     const lowerBound = Math.max(
       0,
+      minSampleTime,
       currentTimeSec - this.options.autoDropPeakLookbackSec,
       fcEv ? fcEv.timeSec : 0,
       tpEv ? tpEv.timeSec : 0,
@@ -715,24 +750,34 @@ export class RoastEngine {
 
   private computeSmoothedRor(timeSec: number, bt: number): number | null {
     const windowSec = this.options.rorWindowSec;
+    const minSampleTime = this.postGapStartTimeSec ?? 0;
+    const segElapsed = timeSec - minSampleTime;
     const targetPastTime = timeSec - windowSec;
     let refPoint: RoastPoint | null = null;
 
-    if (this.points.length > 0) {
-      if (timeSec >= windowSec) {
+    if (this.points.length > 0 && segElapsed >= 10) {
+      if (segElapsed >= windowSec) {
         let bestDiff = Number.POSITIVE_INFINITY;
         for (let i = 0; i < this.points.length; i += 1) {
           const p = this.points[i];
+          if (p.timeSec < minSampleTime) {
+            continue;
+          }
           const diff = Math.abs(p.timeSec - targetPastTime);
           if (diff <= bestDiff) {
             bestDiff = diff;
             refPoint = p;
           }
         }
-      } else if (timeSec >= 10) {
-        const earliest = this.points[0];
-        if (timeSec - earliest.timeSec >= 10) {
-          refPoint = earliest;
+      } else {
+        for (let i = 0; i < this.points.length; i += 1) {
+          const p = this.points[i];
+          if (p.timeSec >= minSampleTime) {
+            if (timeSec - p.timeSec >= 10) {
+              refPoint = p;
+            }
+            break;
+          }
         }
       }
     }
@@ -875,6 +920,8 @@ export class RoastEngine {
     this.notes = [];
     this.resetTpTracker();
     this.resetPostFcTrackers();
+    this.postGapStartTimeSec = null;
+    this.recoveryGraceUntilTimeSec = null;
     return true;
   }
 
@@ -908,12 +955,17 @@ export class RoastEngine {
     return true;
   }
 
-  markDrop(): boolean {
+  markDrop(nowMs?: number): boolean {
     if (this.state !== 'ROASTING' || this.lastBt === null || this.lastTimestampMs === null) {
       return false;
     }
+    if (nowMs !== undefined && this.chargeTimestampMs !== null) {
+      this.elapsedSec = Math.max(this.elapsedSec, (nowMs - this.chargeTimestampMs) / 1000);
+      this.dropTimestampMs = nowMs;
+    } else {
+      this.dropTimestampMs = this.lastTimestampMs;
+    }
     const dropTimeSec = round1(this.elapsedSec);
-    this.dropTimestampMs = this.lastTimestampMs;
     this.elapsedSec = dropTimeSec;
     this.insertEventSorted({
       type: 'DROP',
@@ -926,6 +978,47 @@ export class RoastEngine {
     });
     this.state = this.options.autoEndDelaySec > 0 ? 'COOLING' : 'FINISHED';
     return true;
+  }
+
+  /**
+   * Advances ROASTING timer and COOLING countdown strictly from wall-clock elapsed time
+   * when no USB readings are arriving (without inserting fake/0°C readings or mutating lastTimestampMs).
+   */
+  syncWallClock(nowMs: number): RoastSnapshot {
+    let lastAutoEvent: AutoEventNotice | null = null;
+    let coolingRemainingOverride: number | null | undefined;
+
+    if (this.state === 'ROASTING' && this.chargeTimestampMs !== null) {
+      const wallSec = Math.max(this.elapsedSec, (nowMs - this.chargeTimestampMs) / 1000);
+      this.elapsedSec = wallSec;
+    } else if (this.state === 'COOLING' && this.dropTimestampMs !== null) {
+      const coolingElapsedSec = (nowMs - this.dropTimestampMs) / 1000;
+      if (coolingElapsedSec >= this.options.autoEndDelaySec) {
+        this.state = 'FINISHED';
+        coolingRemainingOverride = 0;
+        lastAutoEvent = this.createAutoNotice(
+          'COOL_END',
+          'SESI SELESAI',
+          this.lastBt,
+          this.elapsedSec,
+        );
+      } else {
+        coolingRemainingOverride = Math.max(
+          0,
+          Math.ceil(this.options.autoEndDelaySec - coolingElapsedSec),
+        );
+      }
+    }
+
+    const snap = this.buildSnapshot({
+      autoDroppedThisSample: false,
+      lastAutoEvent,
+      fcReminderTriggeredThisSample: false,
+    });
+    if (coolingRemainingOverride !== undefined) {
+      snap.coolingRemainingSec = coolingRemainingOverride;
+    }
+    return snap;
   }
 
   finishCooling(): boolean {
@@ -951,6 +1044,8 @@ export class RoastEngine {
     this.suppressedAutoEvents.clear();
     this.resetTpTracker();
     this.resetPostFcTrackers();
+    this.postGapStartTimeSec = null;
+    this.recoveryGraceUntilTimeSec = null;
   }
 
   resetForNewRoast(): void {
@@ -1017,6 +1112,8 @@ export class RoastEngine {
         this.fcReminderActive = false;
         this.resetTpTracker();
         this.resetPostFcTrackers();
+        this.postGapStartTimeSec = null;
+        this.recoveryGraceUntilTimeSec = null;
       }
 
       return type;
@@ -1264,6 +1361,12 @@ export class RoastEngine {
     if (this.state !== 'ROASTING' || !fc || this.lastRor === null) {
       return { anomaly: null, reason: null };
     }
+    if (
+      this.recoveryGraceUntilTimeSec !== null &&
+      this.elapsedSec < this.recoveryGraceUntilTimeSec
+    ) {
+      return { anomaly: null, reason: null };
+    }
 
     const ror = this.lastRor;
     const timeSec = this.elapsedSec;
@@ -1275,8 +1378,9 @@ export class RoastEngine {
       this.postFcHasDeclined = true;
     }
 
+    const minTime = Math.max(fc.timeSec, this.postGapStartTimeSec ?? 0, timeSec - 30);
     const recent30 = this.points.filter(
-      (p) => p.timeSec >= Math.max(fc.timeSec, timeSec - 30) && p.ror !== null,
+      (p) => p.timeSec >= minTime && p.ror !== null,
     );
     let maxRor30 = ror;
     for (const p of recent30) {
@@ -1441,6 +1545,8 @@ export class RoastEngine {
       tpRiseCount: this.tpRiseCount,
       postFcPeakRor: this.postFcPeakRor,
       postFcHasDeclined: this.postFcHasDeclined,
+      postGapStartTimeSec: this.postGapStartTimeSec,
+      recoveryGraceUntilTimeSec: this.recoveryGraceUntilTimeSec,
       options: { ...this.options },
     };
   }
@@ -1486,6 +1592,8 @@ export class RoastEngine {
     this.tpRiseCount = snap.tpRiseCount ?? 0;
     this.postFcPeakRor = snap.postFcPeakRor ?? null;
     this.postFcHasDeclined = Boolean(snap.postFcHasDeclined);
+    this.postGapStartTimeSec = snap.postGapStartTimeSec ?? null;
+    this.recoveryGraceUntilTimeSec = snap.recoveryGraceUntilTimeSec ?? null;
     this.flickStartTimeSec = null;
     this.flickStartRor = null;
     this.prevPostFcRor = this.lastRor;
@@ -1536,7 +1644,7 @@ export class RoastEngine {
     }
 
     return {
-      version: 'v0.4.1-stage4a',
+      version: 'v0.4.2',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,

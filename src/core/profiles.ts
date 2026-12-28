@@ -1,8 +1,8 @@
 import type { ReadFunctionCode } from './modbus.ts';
 
 export type PresetId =
-  | 'pratter-basic-autonics'
-  | 'pratter-plc-readonly'
+  | 'generic-modbus-pid'
+  | 'generic-plc-readonly'
   | 'custom';
 
 export type BaudRate = 4800 | 9600 | 19200 | 38400;
@@ -82,7 +82,7 @@ const DEFAULT_AUTO_EVENTS = {
 };
 
 export const PRESET_BASIC_AUTONICS: ModbusConfig = {
-  presetId: 'pratter-basic-autonics',
+  presetId: 'generic-modbus-pid',
   baudRate: 9600,
   dataBits: 8,
   parity: 'none',
@@ -105,7 +105,7 @@ export const PRESET_BASIC_AUTONICS: ModbusConfig = {
 };
 
 export const PRESET_PLC_READONLY: ModbusConfig = {
-  presetId: 'pratter-plc-readonly',
+  presetId: 'generic-plc-readonly',
   baudRate: 9600,
   dataBits: 8,
   parity: 'none',
@@ -129,14 +129,14 @@ export const PRESET_PLC_READONLY: ModbusConfig = {
 
 export const MODBUS_PRESETS: readonly PresetDefinition[] = [
   {
-    id: 'pratter-basic-autonics',
-    label: 'Pratter Basic (Autonics)',
+    id: 'generic-modbus-pid',
+    label: 'Generic Modbus RTU (PID)',
     description: '9600 8N2 · FC04 · BT Slave 1 (1000) · Single-Sensor default',
     config: PRESET_BASIC_AUTONICS,
   },
   {
-    id: 'pratter-plc-readonly',
-    label: 'Pratter PLC (Read-Only)',
+    id: 'generic-plc-readonly',
+    label: 'Generic PLC (Read-Only)',
     description: '9600 8N1 · FC04 · Slave 1 · BT 1000 / ET 1001',
     config: PRESET_PLC_READONLY,
   },
@@ -187,9 +187,9 @@ export function getPresetConfig(
   current?: ModbusConfig,
 ): ModbusConfig {
   const base =
-    presetId === 'pratter-basic-autonics'
+    presetId === 'generic-modbus-pid'
       ? cloneConfig(PRESET_BASIC_AUTONICS)
-      : presetId === 'pratter-plc-readonly'
+      : presetId === 'generic-plc-readonly'
         ? cloneConfig(PRESET_PLC_READONLY)
         : {
             ...(current
@@ -233,12 +233,17 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
 
   const input = raw as Record<string, unknown>;
 
+  // Migrate legacy preset IDs cleanly without losing saved user settings.
   const presetId: PresetId =
-    input.presetId === 'pratter-basic-autonics' ||
-    input.presetId === 'pratter-plc-readonly' ||
-    input.presetId === 'custom'
-      ? input.presetId
-      : base.presetId;
+    input.presetId === 'generic-modbus-pid' ||
+    input.presetId === 'pratter-basic-autonics'
+      ? 'generic-modbus-pid'
+      : input.presetId === 'generic-plc-readonly' ||
+          input.presetId === 'pratter-plc-readonly'
+        ? 'generic-plc-readonly'
+        : input.presetId === 'custom'
+          ? 'custom'
+          : base.presetId;
 
   const baudRate: BaudRate =
     input.baudRate === 4800 ||

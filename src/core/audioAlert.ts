@@ -19,6 +19,7 @@ export class AudioAlertManager {
   private dropTargetSent = false;
   private lastAnomalyAlertMs: number | null = null;
   private lastAutoEventId = 0;
+  private usbDisconnectAlerted = false;
 
   constructor(enabled = true) {
     this.enabled = enabled;
@@ -293,12 +294,24 @@ export class AudioAlertManager {
     }
   }
 
+  notifyUsbDisconnected(): void {
+    if (!this.enabled || this.usbDisconnectAlerted) {
+      return;
+    }
+    this.usbDisconnectAlerted = true;
+    this.speak('Koneksi USB terputus.', 'warn');
+  }
+
+  resetUsbDisconnectAlert(): void {
+    this.usbDisconnectAlerted = false;
+  }
+
   testAudio(): void {
     this.unlock();
     const prev = this.enabled;
     this.enabled = true;
     this.playChime('info');
-    this.speak('Tes audio Pratter Roast Logger aktif.', 'info');
+    this.speak('Tes audio Roast Studio aktif.', 'info');
     this.enabled = prev;
   }
 }

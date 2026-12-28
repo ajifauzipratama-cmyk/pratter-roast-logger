@@ -611,15 +611,32 @@ export function createReportModal(
   function renderMiniChart(batch: BatchRecord): void {
     destroyPreviewChart();
     const enableEt = batch.summary.enableEt;
-    const btData = batch.points.map((p) => ({ x: p.timeSec / 60, y: p.bt }));
-    const rorData = batch.points
-      .filter((p) => p.ror !== null && p.ror >= 0)
-      .map((p) => ({ x: p.timeSec / 60, y: p.ror as number }));
-    const etData = enableEt
-      ? batch.points
-          .filter((p) => p.et !== null)
-          .map((p) => ({ x: p.timeSec / 60, y: p.et as number }))
-      : [];
+    const btData: Array<{ x: number; y: number | null }> = [];
+    const rorData: Array<{ x: number; y: number | null }> = [];
+    const etData: Array<{ x: number; y: number | null }> = [];
+
+    let prevPt: (typeof batch.points)[number] | null = null;
+    for (const pt of batch.points) {
+      const isGap =
+        Boolean(pt.gapBefore) || (prevPt !== null && pt.timeSec - prevPt.timeSec > 3.5);
+      if (isGap && prevPt !== null) {
+        const gapX = (prevPt.timeSec + 0.05) / 60;
+        btData.push({ x: gapX, y: null });
+        rorData.push({ x: gapX, y: null });
+        if (enableEt) {
+          etData.push({ x: gapX, y: null });
+        }
+      }
+      const min = pt.timeSec / 60;
+      btData.push({ x: min, y: pt.bt });
+      if (pt.ror !== null && pt.ror >= 0) {
+        rorData.push({ x: min, y: pt.ror });
+      }
+      if (enableEt && pt.et !== null) {
+        etData.push({ x: min, y: pt.et });
+      }
+      prevPt = pt;
+    }
 
     let maxTemp = 240;
     for (const pt of batch.points) {
@@ -639,6 +656,7 @@ export function createReportModal(
             borderWidth: 2,
             pointRadius: 0,
             tension: 0.2,
+            spanGaps: false,
             parsing: false,
           },
           {
@@ -649,6 +667,7 @@ export function createReportModal(
             borderWidth: 1.5,
             pointRadius: 0,
             tension: 0.25,
+            spanGaps: false,
             parsing: false,
           },
           {
@@ -659,6 +678,7 @@ export function createReportModal(
             borderWidth: 1.5,
             pointRadius: 0,
             tension: 0.2,
+            spanGaps: false,
             hidden: !enableEt,
             parsing: false,
           },

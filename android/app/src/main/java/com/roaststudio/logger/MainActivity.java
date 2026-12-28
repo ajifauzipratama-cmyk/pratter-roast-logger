@@ -1,4 +1,4 @@
-package com.roastlogger.pratter;
+package com.roaststudio.logger;
 
 import com.getcapacitor.BridgeActivity;
 

@@ -132,7 +132,7 @@ export function buildAllBatchesJson(
     {
       exportType: 'full_backup',
       schemaVersion: 1,
-      appVersion: 'v0.4.1-stage4a',
+      appVersion: 'v0.4.2',
       exportedAtIso,
       batchCount: batches.length,
       batches,

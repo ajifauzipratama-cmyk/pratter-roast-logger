@@ -221,14 +221,33 @@ export function renderBatchChartPngBase64(
   chartCanvas.width = CHART_W;
   chartCanvas.height = CHART_H;
 
-  const btData = batch.points.map((p) => ({ x: p.timeSec / 60, y: p.bt }));
-  const rorData = batch.points
-    .filter((p) => p.ror !== null && p.ror >= 0)
-    .map((p) => ({ x: p.timeSec / 60, y: p.ror as number }));
-  const etData = batch.points
-    .filter((p) => p.et !== null)
-    .map((p) => ({ x: p.timeSec / 60, y: p.et as number }));
-  const hasEtData = batch.summary.enableEt && etData.length > 0;
+  const btData: Array<{ x: number; y: number | null }> = [];
+  const rorData: Array<{ x: number; y: number | null }> = [];
+  const etData: Array<{ x: number; y: number | null }> = [];
+  let hasEtPoints = false;
+
+  let prevPt: (typeof batch.points)[number] | null = null;
+  for (const pt of batch.points) {
+    const isGap =
+      Boolean(pt.gapBefore) || (prevPt !== null && pt.timeSec - prevPt.timeSec > 3.5);
+    if (isGap && prevPt !== null) {
+      const gapX = (prevPt.timeSec + 0.05) / 60;
+      btData.push({ x: gapX, y: null });
+      rorData.push({ x: gapX, y: null });
+      etData.push({ x: gapX, y: null });
+    }
+    const min = pt.timeSec / 60;
+    btData.push({ x: min, y: pt.bt });
+    if (pt.ror !== null && pt.ror >= 0) {
+      rorData.push({ x: min, y: pt.ror });
+    }
+    if (pt.et !== null) {
+      hasEtPoints = true;
+      etData.push({ x: min, y: pt.et });
+    }
+    prevPt = pt;
+  }
+  const hasEtData = batch.summary.enableEt && hasEtPoints;
 
   let maxTemp = 230;
   for (const pt of batch.points) {
@@ -260,6 +279,7 @@ export function renderBatchChartPngBase64(
           borderWidth: 3,
           pointRadius: 0,
           tension: 0.2,
+          spanGaps: false,
           parsing: false,
         },
         {
@@ -271,6 +291,7 @@ export function renderBatchChartPngBase64(
           borderWidth: 2.3,
           pointRadius: 0,
           tension: 0.25,
+          spanGaps: false,
           parsing: false,
         },
         {
@@ -282,6 +303,7 @@ export function renderBatchChartPngBase64(
           borderWidth: 2,
           pointRadius: 0,
           tension: 0.2,
+          spanGaps: false,
           hidden: !hasEtData,
           parsing: false,
         },
