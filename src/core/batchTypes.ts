@@ -1,8 +1,13 @@
 import type {
+  ActiveBbpState,
+  BbpSummary,
+  ReferenceBatchMeta,
   RoastEngineSnapshot,
   RoastPoint,
   RoastSummary,
 } from './roastEngine.ts';
+
+export type { ActiveBbpState, BbpSummary, ReferenceBatchMeta };
 
 export type RoastLevel =
   | ''
@@ -44,6 +49,10 @@ export interface BatchRecord {
   meta: BatchMetadata;
   summary: RoastSummary;
   points: RoastPoint[];
+  referenceBatchId?: string;
+  referenceBatchLabel?: string;
+  referenceChargeTempC?: number | null;
+  bbp?: BbpSummary;
 }
 
 export interface BatchListItem {
@@ -53,6 +62,9 @@ export interface BatchListItem {
   sourceMode: 'LIVE' | 'MOCK';
   meta: BatchMetadata;
   summary: RoastSummary;
+  referenceBatchId?: string;
+  referenceBatchLabel?: string;
+  bbp?: BbpSummary;
 }
 
 export interface ActiveSessionDraft {
@@ -60,4 +72,12 @@ export interface ActiveSessionDraft {
   savedAtIso: string;
   sourceMode: 'LIVE' | 'MOCK';
   snapshot: RoastEngineSnapshot;
+}
+
+export interface PersistedActiveBbp {
+  mode: 'LIVE' | 'MOCK';
+  startMs: number;
+  startTempC: number | null;
+  minTempC: number | null;
+  minTempAtSec: number | null;
 }

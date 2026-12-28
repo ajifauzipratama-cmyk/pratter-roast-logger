@@ -47,10 +47,16 @@ export interface ReportModalHandlers {
   onExportJson: (batch: BatchRecord) => Promise<void>;
   onExportPng: (batch: BatchRecord, theme: PngReportTheme) => Promise<void>;
   onDeleteBatch: (id: string) => Promise<void>;
+  onSetReference: (batch: BatchRecord) => void;
+  onClearReference: () => void;
 }
 
 export interface ReportModalController {
-  open: (batch: BatchRecord, options?: { fromHistory?: boolean }) => void;
+  open: (
+    batch: BatchRecord,
+    options?: { fromHistory?: boolean; isActiveReference?: boolean },
+  ) => void;
+  setActiveReferenceId: (id: string | null) => void;
   close: () => void;
 }
 
@@ -110,6 +116,7 @@ export function createReportModal(
 
   let activeBatch: BatchRecord | null = null;
   let openedFromHistory = false;
+  let activeReferenceId: string | null = null;
   let previewChart: Chart | null = null;
   let selectedRating: number | null = null;
   let selectedPngTheme: PngReportTheme = loadPngTheme();
@@ -127,13 +134,20 @@ export function createReportModal(
     'flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3.5';
 
   const titleWrap = document.createElement('div');
+  const titleRow = document.createElement('div');
+  titleRow.className = 'flex items-center gap-2';
   const title = document.createElement('h2');
   title.id = 'report-modal-title';
   title.className = 'text-base font-bold text-zinc-100';
   title.textContent = 'Laporan Pasca-Roast';
+  const refBadge = document.createElement('span');
+  refBadge.className =
+    'font-mono-tech hidden rounded border border-sky-400/70 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300';
+  refBadge.textContent = 'REF AKTIF';
+  titleRow.append(title, refBadge);
   const subtitle = document.createElement('p');
   subtitle.className = 'font-mono-tech text-xs text-zinc-400';
-  titleWrap.append(title, subtitle);
+  titleWrap.append(titleRow, subtitle);
 
   const closeTopBtn = document.createElement('button');
   closeTopBtn.type = 'button';
@@ -214,6 +228,15 @@ export function createReportModal(
   avgRorValues.textContent = 'DRY -- · MID -- · DEV --';
   avgRorRow.append(avgRorTitle, avgRorValues);
 
+  const extraInfoBox = document.createElement('div');
+  extraInfoBox.className =
+    'font-mono-tech hidden flex-col gap-1 rounded border border-zinc-800 bg-[#0d1117] px-3 py-2 text-[11px]';
+  const refInfoLine = document.createElement('div');
+  refInfoLine.className = 'hidden text-sky-300';
+  const bbpInfoLine = document.createElement('div');
+  bbpInfoLine.className = 'hidden text-cyan-300';
+  extraInfoBox.append(refInfoLine, bbpInfoLine);
+
   const chartWrap = document.createElement('div');
   chartWrap.className =
     'relative h-52 w-full rounded-md border border-zinc-800 bg-[#0b0d10] p-2';
@@ -231,7 +254,7 @@ export function createReportModal(
   eventsList.className = 'font-mono-tech max-h-36 space-y-1 overflow-y-auto text-xs';
   eventsBox.append(eventsTitle, eventsList);
 
-  leftCol.append(metricsGrid, deltaWrap, avgRorRow, chartWrap, eventsBox);
+  leftCol.append(metricsGrid, deltaWrap, avgRorRow, extraInfoBox, chartWrap, eventsBox);
 
   // Right Column: Metadata form + live weight loss
   const form = document.createElement('form');
@@ -446,13 +469,50 @@ export function createReportModal(
   syncPngThemeButtons();
   pngThemeGroup.append(pngThemePrefix, pngLightBtn, pngDarkBtn);
 
+  const refActionBtn = document.createElement('button');
+  refActionBtn.type = 'button';
+  refActionBtn.className =
+    'cursor-pointer rounded-md border border-sky-500/60 bg-sky-500/15 px-3 py-2 text-xs font-bold text-sky-300 hover:bg-sky-500/25';
+  refActionBtn.textContent = 'Jadikan Referensi';
+
+  function syncReferenceUi(): void {
+    const isRef =
+      activeBatch !== null &&
+      activeReferenceId !== null &&
+      activeBatch.id === activeReferenceId;
+    refBadge.classList.toggle('hidden', !isRef);
+    if (isRef) {
+      refActionBtn.textContent = 'Lepas Referensi';
+      refActionBtn.className =
+        'cursor-pointer rounded-md border border-zinc-600 bg-zinc-900 px-3 py-2 text-xs font-bold text-zinc-200 hover:border-red-500/60 hover:text-red-300';
+    } else {
+      refActionBtn.textContent = 'Jadikan Referensi';
+      refActionBtn.className =
+        'cursor-pointer rounded-md border border-sky-500/60 bg-sky-500/15 px-3 py-2 text-xs font-bold text-sky-300 hover:bg-sky-500/25';
+    }
+  }
+
+  refActionBtn.addEventListener('click', () => {
+    if (!activeBatch) return;
+    const isRef =
+      activeReferenceId !== null && activeBatch.id === activeReferenceId;
+    if (isRef) {
+      handlers.onClearReference();
+      showStatus('Referensi aktif dilepas.', 'info');
+    } else {
+      const updated = buildUpdatedRecord() ?? activeBatch;
+      handlers.onSetReference(updated);
+      showStatus('Batch ini dijadikan kurva referensi aktif.', 'ok');
+    }
+  });
+
   const deleteBtn = document.createElement('button');
   deleteBtn.type = 'button';
   deleteBtn.className =
     'hidden cursor-pointer rounded-md border border-red-500/60 bg-red-950/60 px-3 py-2 text-xs font-bold text-red-200 hover:bg-red-900/70';
   deleteBtn.textContent = 'Hapus Batch';
 
-  exportGroup.append(csvBtn, jsonBtn, pngBtn, pngThemeGroup, deleteBtn);
+  exportGroup.append(csvBtn, jsonBtn, pngBtn, pngThemeGroup, refActionBtn, deleteBtn);
 
   const actionGroup = document.createElement('div');
   actionGroup.className = 'flex items-center gap-2';
@@ -731,12 +791,19 @@ export function createReportModal(
   }
 
   return {
-    open(batch: BatchRecord, options?: { fromHistory?: boolean }) {
+    open(
+      batch: BatchRecord,
+      options?: { fromHistory?: boolean; isActiveReference?: boolean },
+    ) {
       destroyPreviewChart();
       activeBatch = JSON.parse(JSON.stringify(batch)) as BatchRecord;
       openedFromHistory = Boolean(options?.fromHistory);
+      if (options?.isActiveReference !== undefined) {
+        activeReferenceId = options.isActiveReference ? batch.id : null;
+      }
       deleteBtn.classList.toggle('hidden', !openedFromHistory);
       statusMsg.classList.add('hidden');
+      syncReferenceUi();
 
       const dateStr = new Date(batch.createdAtIso).toLocaleString('id-ID', {
         dateStyle: 'medium',
@@ -774,6 +841,26 @@ export function createReportModal(
 
       const avgRor = calculatePhaseAvgRor(batch.summary);
       avgRorValues.textContent = `DRY ${avgRor.dry !== null ? avgRor.dry.toFixed(1) : '--'} · MID ${avgRor.mid !== null ? avgRor.mid.toFixed(1) : '--'} · DEV ${avgRor.dev !== null ? avgRor.dev.toFixed(1) : '--'}`;
+
+      const refLbl = batch.referenceBatchLabel ?? batch.summary.referenceBatchLabel;
+      const bbp = batch.bbp ?? batch.summary.bbp;
+      if (refLbl) {
+        refInfoLine.textContent = `Ref: ${refLbl}`;
+        refInfoLine.classList.remove('hidden');
+      } else {
+        refInfoLine.classList.add('hidden');
+      }
+      if (bbp) {
+        bbpInfoLine.textContent = `BBP ${fmtDelta(bbp.durationSec)} · Min ${
+          bbp.minTempC !== null ? `${bbp.minTempC.toFixed(1)}°C` : '--'
+        } · Pulih ${fmtDelta(bbp.recoverySec)}`;
+        bbpInfoLine.classList.remove('hidden');
+      } else {
+        bbpInfoLine.classList.add('hidden');
+      }
+      const hasExtra = Boolean(refLbl || bbp);
+      extraInfoBox.classList.toggle('hidden', !hasExtra);
+      extraInfoBox.classList.toggle('flex', hasExtra);
 
       eventsList.replaceChildren();
       for (const ev of batch.summary.events) {
@@ -819,6 +906,10 @@ export function createReportModal(
           renderMiniChart(activeBatch);
         }
       });
+    },
+    setActiveReferenceId(id: string | null) {
+      activeReferenceId = id;
+      syncReferenceUi();
     },
     close() {
       destroyPreviewChart();

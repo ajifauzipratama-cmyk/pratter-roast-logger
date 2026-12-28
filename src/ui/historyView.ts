@@ -4,11 +4,14 @@ import { formatMmSs } from '../core/exportFormatters.ts';
 export interface HistoryViewHandlers {
   onBackToLogger: () => void;
   onSelectBatch: (id: string) => void;
+  onSetReference: (id: string) => void;
+  onClearReference: () => void;
   onBackupAllJson: () => void;
 }
 
 export interface HistoryViewController {
   setBatches: (items: BatchListItem[]) => void;
+  setActiveReferenceId: (id: string | null) => void;
   showMessage: (text: string, tone?: 'info' | 'error') => void;
 }
 
@@ -17,6 +20,7 @@ export function createHistoryView(
   handlers: HistoryViewHandlers,
 ): HistoryViewController {
   let allItems: BatchListItem[] = [];
+  let activeReferenceId: string | null = null;
   let searchTerm = '';
 
   const shell = document.createElement('main');
@@ -134,17 +138,27 @@ export function createHistoryView(
     }
 
     for (const item of filtered) {
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className =
-        'theme-panel flex cursor-pointer flex-col gap-2 rounded-lg border p-4 text-left transition hover:border-amber-500/70';
+      const isRef = activeReferenceId !== null && item.id === activeReferenceId;
+
+      const card = document.createElement('div');
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
+      card.className = isRef
+        ? 'theme-panel flex cursor-pointer flex-col gap-2 rounded-lg border border-sky-500/80 p-4 text-left transition hover:border-sky-400'
+        : 'theme-panel flex cursor-pointer flex-col gap-2 rounded-lg border p-4 text-left transition hover:border-amber-500/70';
       card.addEventListener('click', () => handlers.onSelectBatch(item.id));
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handlers.onSelectBatch(item.id);
+        }
+      });
 
       const top = document.createElement('div');
       top.className = 'flex flex-wrap items-center justify-between gap-2';
 
       const codeWrap = document.createElement('div');
-      codeWrap.className = 'flex items-center gap-2';
+      codeWrap.className = 'flex flex-wrap items-center gap-1.5';
       const code = document.createElement('span');
       code.className = 'font-mono-tech text-xs font-bold text-amber-400';
       code.textContent = item.meta.batchCode;
@@ -155,6 +169,14 @@ export function createHistoryView(
           : 'font-mono-tech rounded border border-amber-500/40 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-300';
       modePill.textContent = item.sourceMode;
       codeWrap.append(code, modePill);
+
+      if (isRef) {
+        const refBadge = document.createElement('span');
+        refBadge.className =
+          'font-mono-tech rounded border border-sky-400/70 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300';
+        refBadge.textContent = 'REF AKTIF';
+        codeWrap.append(refBadge);
+      }
 
       const dateEl = document.createElement('span');
       dateEl.className = 'font-mono-tech theme-text-muted text-[11px]';
@@ -210,7 +232,39 @@ export function createHistoryView(
         .join(' · ');
       bottom.append(wEl, lvlEl);
 
-      card.append(top, beanEl, statsRow, bottom);
+      // Reference action row (stopPropagation prevents opening reportModal)
+      const refRow = document.createElement('div');
+      refRow.className = 'flex items-center justify-between gap-2 pt-1 border-t border-zinc-500/15';
+      const refHint = document.createElement('span');
+      refHint.className = 'font-mono-tech truncate text-[10px] theme-text-muted';
+      const bbp = item.bbp ?? item.summary.bbp;
+      refHint.textContent = bbp
+        ? `BBP ${formatMmSs(bbp.durationSec)}`
+        : item.referenceBatchLabel ?? item.summary.referenceBatchLabel
+          ? `Ref: ${item.referenceBatchLabel ?? item.summary.referenceBatchLabel}`
+          : '';
+      const refActionBtn = document.createElement('button');
+      refActionBtn.type = 'button';
+      if (isRef) {
+        refActionBtn.className =
+          'cursor-pointer rounded border border-zinc-600 bg-zinc-900 px-2 py-1 text-[11px] font-semibold text-zinc-200 hover:border-red-500/60 hover:text-red-300';
+        refActionBtn.textContent = 'Lepas Referensi';
+        refActionBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          handlers.onClearReference();
+        });
+      } else {
+        refActionBtn.className =
+          'cursor-pointer rounded border border-sky-500/50 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-400 hover:bg-sky-500/20';
+        refActionBtn.textContent = 'Jadikan Referensi';
+        refActionBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          handlers.onSetReference(item.id);
+        });
+      }
+      refRow.append(refHint, refActionBtn);
+
+      card.append(top, beanEl, statsRow, bottom, refRow);
       listContainer.append(card);
     }
   }
@@ -220,6 +274,10 @@ export function createHistoryView(
   return {
     setBatches(items: BatchListItem[]) {
       allItems = items;
+      renderList();
+    },
+    setActiveReferenceId(id: string | null) {
+      activeReferenceId = id;
       renderList();
     },
     showMessage,

@@ -23,6 +23,7 @@ export interface ChartScopePluginState {
   isLiveRoasting: boolean;
   currentPoint: { timeSec: number; bt: number } | null;
   projectionEndLabel: ScopeProjectionLabel | null;
+  referenceEvents?: RoastEvent[];
   fillBackground?: boolean;
 }
 
@@ -133,7 +134,15 @@ export function createChartScopePlugin(
       }
 
       const xScale = scales.x;
-      if (!xScale || !chartArea || state.events.length === 0) {
+      if (!xScale || !chartArea) {
+        return;
+      }
+
+      const hasRefMarkers =
+        state.mode === 'live' &&
+        Array.isArray(state.referenceEvents) &&
+        state.referenceEvents.length > 0;
+      if (state.events.length === 0 && !hasRefMarkers) {
         return;
       }
 
@@ -190,6 +199,52 @@ export function createChartScopePlugin(
         const x2 = toX(devEndSec);
         ctx.fillStyle = palette.bandDev;
         ctx.fillRect(x1, chartArea.top, x2 - x1, areaH);
+      }
+
+      // Subtle reference event vertical markers (live mode only, clipped to chartArea)
+      if (hasRefMarkers && state.referenceEvents) {
+        const refTagMap: Partial<Record<RoastEvent['type'], string>> = {
+          DRY_END: 'rDE',
+          FC_START: 'rFC',
+          DROP: 'rDR',
+        };
+        const refColorMap: Partial<Record<RoastEvent['type'], string>> = {
+          DRY_END: palette.deDot,
+          FC_START: palette.fcDot,
+          DROP: palette.dropDot,
+        };
+        ctx.save();
+        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        for (const rev of state.referenceEvents) {
+          const tag = refTagMap[rev.type];
+          const color = refColorMap[rev.type];
+          if (!tag || !color) {
+            continue;
+          }
+          const rx = toX(rev.timeSec);
+          if (rx < chartArea.left || rx > chartArea.right) {
+            continue;
+          }
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = state.theme === 'dark' ? 0.24 : 0.28;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 5]);
+          ctx.beginPath();
+          ctx.moveTo(rx, chartArea.top);
+          ctx.lineTo(rx, chartArea.bottom);
+          ctx.stroke();
+
+          ctx.setLineDash([]);
+          ctx.fillStyle = color;
+          ctx.globalAlpha = state.theme === 'dark' ? 0.48 : 0.55;
+          ctx.beginPath();
+          ctx.arc(rx, chartArea.bottom - 3, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillText(tag, rx, chartArea.bottom - 8);
+        }
+        ctx.restore();
       }
 
       ctx.restore();

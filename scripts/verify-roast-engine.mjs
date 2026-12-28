@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.4.2');
+  assert.equal(parsed.version, 'v0.5.0');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);
@@ -892,6 +892,126 @@ test('Manual DROP while disconnected succeeds with wall-clock timeSec and last v
   assert.equal(finished.state, 'FINISHED');
   assert.equal(finished.coolingRemainingSec, 0);
   assert.equal(finished.lastAutoEvent?.type, 'COOL_END');
+});
+
+// 22. v0.5.0 BBP full lifecycle: starts at DROP, ignores 0°C, survives NEW ROAST, locks on next CHARGE with recoverySec
+test('BBP starts at DROP with null min, ignores 0°C, survives NEW ROAST, and locks onto next CHARGE with recoverySec', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: false,
+    autoEndDelaySec: 15,
+  });
+  const t0 = 1_700_000_000_000;
+
+  // Before first DROP: no BBP
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  assert.equal(engine.getSnapshot().activeBbp, null);
+  engine.markCharge();
+  assert.equal(engine.getSnapshot().lockedBbp, null);
+
+  // STOP without DROP MUST NOT start BBP
+  engine.pushReading({ bt: 150, et: null, timestampMs: t0 + 120_000 });
+  engine.stopRoast();
+  assert.equal(engine.getSnapshot().activeBbp, null);
+
+  // Complete Batch 1 -> DROP at 600s (208.5°C) starts BBP
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 + 200_000 });
+  engine.markCharge();
+  engine.pushReading({ bt: 208.5, et: null, timestampMs: t0 + 800_000 });
+  engine.markDrop(t0 + 800_000);
+
+  const dropSnap = engine.getSnapshot();
+  assert.ok(dropSnap.activeBbp, 'DROP must start activeBbp');
+  assert.equal(dropSnap.activeBbp.startTempC, 208.5);
+  assert.equal(dropSnap.activeBbp.minTempC, null, 'minTempC must initialize to null at DROP');
+  assert.equal(dropSnap.activeBbp.minTempAtSec, null);
+
+  // Cooling readings update minTempC; 0°C reading MUST be ignored
+  engine.pushReading({ bt: 0, et: null, timestampMs: t0 + 805_000 });
+  assert.equal(engine.getSnapshot().activeBbp?.minTempC, null);
+  engine.pushReading({ bt: 175.0, et: null, timestampMs: t0 + 810_000 });
+  assert.equal(engine.getSnapshot().activeBbp?.minTempC, 175.0);
+  assert.equal(engine.getSnapshot().activeBbp?.minTempAtSec, 10);
+
+  // Finish cooling and press NEW ROAST -> BBP MUST stay alive!
+  engine.pushReading({ bt: 162.4, et: null, timestampMs: t0 + 914_000 }); // +114s from DROP
+  assert.equal(engine.getSnapshot().state, 'FINISHED');
+  engine.resetForNewRoast();
+  const idleBbp = engine.getSnapshot().activeBbp;
+  assert.ok(idleBbp, 'activeBbp must persist across resetForNewRoast()');
+  assert.equal(idleBbp.minTempC, 162.4);
+  assert.equal(idleBbp.minTempAtSec, 114);
+
+  // Wall-clock moving backward must NEVER make BBP durationSec negative or go backward
+  const backwardSnap = engine.syncWallClock(t0 + 700_000);
+  assert.equal(backwardSnap.activeBbp?.durationSec, 114);
+
+  // Warm back up to 205.0°C at +252s (04:12) and CHARGE Batch 2 with reference metadata
+  engine.setActiveReferenceMeta({
+    referenceBatchId: 'ref_1',
+    referenceBatchLabel: 'Ethiopia Ref',
+    referenceChargeTempC: 206.0,
+  });
+  engine.pushReading({ bt: 205.0, et: null, timestampMs: t0 + 1_052_000 });
+  assert.equal(engine.getSnapshot().activeBbp?.recoverySec, 138); // 252 - 114
+  engine.markCharge();
+
+  const b2Snap = engine.getSnapshot();
+  assert.equal(b2Snap.activeBbp, null, 'CHARGE must clear activeBbp after locking');
+  assert.deepEqual(b2Snap.lockedBbp, {
+    durationSec: 252,
+    startTempC: 208.5,
+    minTempC: 162.4,
+    minTempAtSec: 114,
+    recoverySec: 138,
+    chargeTempC: 205.0,
+  });
+
+  const summary = engine.getRoastSummary();
+  assert.deepEqual(summary.bbp, b2Snap.lockedBbp);
+  assert.equal(summary.referenceBatchId, 'ref_1');
+  assert.equal(summary.referenceBatchLabel, 'Ethiopia Ref');
+  assert.equal(summary.referenceChargeTempC, 206.0);
+});
+
+// 23. v0.5.0 BBP undo on DROP, clearBbp(), and 45-minute auto-expiration (> 2700s)
+test('BBP clears on DROP undo, clearBbp(), and auto-expires after 2700s (45 min)', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: false,
+    autoEndDelaySec: 0,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  engine.pushReading({ bt: 208, et: null, timestampMs: t0 + 500_000 });
+  engine.markDrop(t0 + 500_000);
+  assert.ok(engine.getSnapshot().activeBbp);
+
+  // Undo DROP clears activeBbp
+  engine.undoLastEvent();
+  assert.equal(engine.getSnapshot().state, 'ROASTING');
+  assert.equal(engine.getSnapshot().activeBbp, null);
+
+  // Re-DROP then clearBbp()
+  engine.markDrop(t0 + 510_000);
+  assert.ok(engine.getSnapshot().activeBbp);
+  engine.clearBbp();
+  assert.equal(engine.getSnapshot().activeBbp, null);
+
+  // New batch -> DROP -> expire after > 2700s via syncWallClock
+  engine.resetForNewRoast();
+  engine.pushReading({ bt: 204, et: null, timestampMs: t0 + 600_000 });
+  engine.markCharge();
+  engine.pushReading({ bt: 207, et: null, timestampMs: t0 + 1_100_000 });
+  engine.markDrop(t0 + 1_100_000);
+  assert.ok(engine.getSnapshot().activeBbp);
+
+  const withinLimit = engine.syncWallClock(t0 + 1_100_000 + 2700_000);
+  assert.equal(withinLimit.activeBbp?.durationSec, 2700);
+  const expired = engine.syncWallClock(t0 + 1_100_000 + 2701_000);
+  assert.equal(expired.activeBbp, null, 'BBP must auto-expire past 45 minutes');
 });
 
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);

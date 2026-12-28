@@ -105,6 +105,30 @@ export interface RoastEngineOptions {
   autoEndDelaySec: number;
 }
 
+export interface BbpSummary {
+  durationSec: number;
+  startTempC: number | null;
+  minTempC: number | null;
+  minTempAtSec: number | null;
+  recoverySec: number | null;
+  chargeTempC: number | null;
+}
+
+export interface ActiveBbpState {
+  startMs: number;
+  durationSec: number;
+  startTempC: number | null;
+  minTempC: number | null;
+  minTempAtSec: number | null;
+  recoverySec: number | null;
+}
+
+export interface ReferenceBatchMeta {
+  referenceBatchId: string;
+  referenceBatchLabel: string;
+  referenceChargeTempC: number | null;
+}
+
 export interface RoastSnapshot {
   state: RoastState;
   elapsedSec: number;
@@ -139,6 +163,8 @@ export interface RoastSnapshot {
   fcReminderActive: boolean;
   fcReminderTriggeredThisSample: boolean;
   coolingRemainingSec: number | null;
+  activeBbp: ActiveBbpState | null;
+  lockedBbp: BbpSummary | null;
 }
 
 export interface RoastSummary {
@@ -152,6 +178,10 @@ export interface RoastSummary {
   phases: PhaseMetrics;
   notes: RoastNote[];
   samples15s: RoastPoint[];
+  bbp?: BbpSummary;
+  referenceBatchId?: string;
+  referenceBatchLabel?: string;
+  referenceChargeTempC?: number | null;
 }
 
 export interface RoastEngineSnapshot {
@@ -183,6 +213,8 @@ export interface RoastEngineSnapshot {
   postFcHasDeclined: boolean;
   postGapStartTimeSec?: number | null;
   recoveryGraceUntilTimeSec?: number | null;
+  lockedBbp?: BbpSummary | null;
+  referenceMeta?: ReferenceBatchMeta | null;
   options: RoastEngineOptions;
 }
 
@@ -192,8 +224,17 @@ interface IdleSample {
   et: number | null;
 }
 
+interface ActiveBbpInternal {
+  startMs: number;
+  lastMs: number;
+  startTempC: number | null;
+  minTempC: number | null;
+  minTempAtSec: number | null;
+}
+
 const DEFAULT_FC_TARGET_BT = 195.0;
 const IDLE_BUFFER_MAX_MS = 15_000;
+const BBP_MAX_DURATION_SEC = 2700; // 45 minutes max
 const TP_MIN_DROP_FROM_CHARGE = 3.0;
 const TP_RISE_CONFIRM_DELTA = 0.8;
 const TP_RISE_CONFIRM_SAMPLES = 3;
@@ -244,6 +285,14 @@ export class RoastEngine {
 
   // Persistent local-history baseline for DE prediction (never cleared on stop/new roast)
   private baselineDeSec: number | null = null;
+
+  // Active reference metadata (persisted across stop/new roast until changed/cleared)
+  private activeReferenceMeta: ReferenceBatchMeta | null = null;
+  private batchReferenceMeta: ReferenceBatchMeta | null = null;
+
+  // Between Batch Protocol (BBP) state
+  private activeBbp: ActiveBbpInternal | null = null;
+  private lockedBbp: BbpSummary | null = null;
 
   // Auto-TP state
   private tpConfirmed = false;
@@ -361,6 +410,152 @@ export class RoastEngine {
       sec !== null && Number.isFinite(sec) && sec > 0 ? round1(sec) : null;
   }
 
+  /**
+   * Sets active reference metadata copied onto newly started batches at CHARGE.
+   * Persists across stopRoast() and resetForNewRoast() until explicitly changed or cleared.
+   */
+  setActiveReferenceMeta(meta: ReferenceBatchMeta | null): void {
+    this.activeReferenceMeta = meta ? { ...meta } : null;
+  }
+
+  clearBbp(): void {
+    this.activeBbp = null;
+  }
+
+  getActiveBbpState(): ActiveBbpState | null {
+    if (!this.activeBbp) {
+      return null;
+    }
+    const durationSec = Math.max(
+      0,
+      round1((this.activeBbp.lastMs - this.activeBbp.startMs) / 1000),
+    );
+    const recoverySec =
+      this.activeBbp.minTempAtSec !== null
+        ? Math.max(0, round1(durationSec - this.activeBbp.minTempAtSec))
+        : null;
+    return {
+      startMs: this.activeBbp.startMs,
+      durationSec,
+      startTempC: this.activeBbp.startTempC,
+      minTempC: this.activeBbp.minTempC,
+      minTempAtSec: this.activeBbp.minTempAtSec,
+      recoverySec,
+    };
+  }
+
+  restoreActiveBbp(
+    saved: {
+      startMs: number;
+      startTempC: number | null;
+      minTempC: number | null;
+      minTempAtSec: number | null;
+    },
+    nowMs: number,
+  ): boolean {
+    if (
+      !Number.isFinite(saved.startMs) ||
+      !Number.isFinite(nowMs) ||
+      nowMs < saved.startMs
+    ) {
+      this.activeBbp = null;
+      return false;
+    }
+    const elapsedSec = (nowMs - saved.startMs) / 1000;
+    if (elapsedSec > BBP_MAX_DURATION_SEC) {
+      this.activeBbp = null;
+      return false;
+    }
+    this.activeBbp = {
+      startMs: saved.startMs,
+      lastMs: nowMs,
+      startTempC:
+        saved.startTempC !== null && Number.isFinite(saved.startTempC)
+          ? round1(saved.startTempC)
+          : null,
+      minTempC:
+        saved.minTempC !== null &&
+        Number.isFinite(saved.minTempC) &&
+        saved.minTempC > 0
+          ? round1(saved.minTempC)
+          : null,
+      minTempAtSec:
+        saved.minTempAtSec !== null &&
+        Number.isFinite(saved.minTempAtSec) &&
+        saved.minTempAtSec >= 0 &&
+        saved.minTempAtSec <= elapsedSec
+          ? round1(saved.minTempAtSec)
+          : null,
+    };
+    return true;
+  }
+
+  private startBbp(dropTimestampMs: number, dropBt: number): void {
+    this.activeBbp = {
+      startMs: dropTimestampMs,
+      lastMs: dropTimestampMs,
+      startTempC: round1(dropBt),
+      minTempC: null,
+      minTempAtSec: null,
+    };
+  }
+
+  private updateBbpFromReading(timestampMs: number, bt: number): void {
+    if (!this.activeBbp) {
+      return;
+    }
+    if (!Number.isFinite(bt) || bt <= 0) {
+      return;
+    }
+    const elapsedSec = Math.max(0, (timestampMs - this.activeBbp.startMs) / 1000);
+    if (elapsedSec > BBP_MAX_DURATION_SEC) {
+      this.activeBbp = null;
+      return;
+    }
+    if (timestampMs > this.activeBbp.lastMs) {
+      this.activeBbp.lastMs = timestampMs;
+    }
+    if (this.activeBbp.minTempC === null || bt < this.activeBbp.minTempC) {
+      this.activeBbp.minTempC = round1(bt);
+      this.activeBbp.minTempAtSec = round1(elapsedSec);
+    }
+  }
+
+  private lockBbpForCharge(chargeTimestampMs: number, chargeBt: number): void {
+    this.lockedBbp = null;
+    if (!this.activeBbp) {
+      return;
+    }
+    const rawDur = (chargeTimestampMs - this.activeBbp.startMs) / 1000;
+    const durationSec = round1(rawDur);
+    if (durationSec > 0 && durationSec <= BBP_MAX_DURATION_SEC) {
+      const validMinAt =
+        this.activeBbp.minTempAtSec !== null &&
+        this.activeBbp.minTempAtSec >= 0 &&
+        this.activeBbp.minTempAtSec <= durationSec
+          ? this.activeBbp.minTempAtSec
+          : null;
+      const validMinC = validMinAt !== null ? this.activeBbp.minTempC : null;
+      const recoverySec =
+        validMinAt !== null ? Math.max(0, round1(durationSec - validMinAt)) : null;
+      this.lockedBbp = {
+        durationSec,
+        startTempC: this.activeBbp.startTempC,
+        minTempC: validMinC,
+        minTempAtSec: validMinAt,
+        recoverySec,
+        chargeTempC: round1(chargeBt),
+      };
+    }
+    this.activeBbp = null;
+  }
+
+  private captureReferenceMetaForBatch(): void {
+    this.batchReferenceMeta = this.activeReferenceMeta
+      ? { ...this.activeReferenceMeta }
+      : null;
+  }
+
   private getEvent(type: RoastEventType): RoastEvent | undefined {
     return this.events.find((e) => e.type === type);
   }
@@ -424,6 +619,9 @@ export class RoastEngine {
       const autoChargeNotice = this.tryAutoCharge(timestampMs, bt);
       if (autoChargeNotice) {
         lastAutoEvent = autoChargeNotice;
+      } else {
+        // Update BBP only when Auto-Charge did NOT lock it onto the new batch
+        this.updateBbpFromReading(timestampMs, bt);
       }
     } else if (this.state === 'ROASTING' && this.chargeTimestampMs !== null) {
       const timeSec = Math.max(0, (timestampMs - this.chargeTimestampMs) / 1000);
@@ -536,6 +734,8 @@ export class RoastEngine {
         ror: null,
       });
 
+      this.updateBbpFromReading(timestampMs, bt);
+
       const coolingElapsedSec = (timestampMs - this.dropTimestampMs) / 1000;
       if (coolingElapsedSec >= this.options.autoEndDelaySec) {
         this.state = 'FINISHED';
@@ -546,6 +746,8 @@ export class RoastEngine {
           this.elapsedSec,
         );
       }
+    } else if (this.state === 'FINISHED') {
+      this.updateBbpFromReading(timestampMs, bt);
     }
 
     return this.buildSnapshot({
@@ -603,6 +805,9 @@ export class RoastEngine {
     this.suppressedAutoEvents.delete('DRY_END');
     this.suppressedAutoEvents.delete('FC_START');
     this.suppressedAutoEvents.delete('DROP');
+
+    this.lockBbpForCharge(peakSample.timestampMs, peakSample.bt);
+    this.captureReferenceMetaForBatch();
 
     this.state = 'ROASTING';
     this.chargeTimestampMs = peakSample.timestampMs;
@@ -737,6 +942,7 @@ export class RoastEngine {
 
     // Step D: Clear false post-peak CRASH/FLICK trackers triggered during the dump slope
     this.resetPostFcTrackers();
+    this.startBbp(dropTimestampMs, chosenPeak.bt);
 
     const coolingElapsedSec = (currentTimestampMs - dropTimestampMs) / 1000;
     if (this.options.autoEndDelaySec > 0 && coolingElapsedSec < this.options.autoEndDelaySec) {
@@ -889,6 +1095,9 @@ export class RoastEngine {
       return false;
     }
 
+    this.lockBbpForCharge(this.lastTimestampMs, this.lastBt);
+    this.captureReferenceMetaForBatch();
+
     this.suppressedAutoEvents.clear();
     this.idleBuffer = [];
     this.state = 'ROASTING';
@@ -976,13 +1185,14 @@ export class RoastEngine {
       source: 'manual',
       auto: false,
     });
+    this.startBbp(this.dropTimestampMs, this.lastBt);
     this.state = this.options.autoEndDelaySec > 0 ? 'COOLING' : 'FINISHED';
     return true;
   }
 
   /**
-   * Advances ROASTING timer and COOLING countdown strictly from wall-clock elapsed time
-   * when no USB readings are arriving (without inserting fake/0°C readings or mutating lastTimestampMs).
+   * Advances ROASTING timer, COOLING countdown, and active BBP timer strictly from wall-clock elapsed time
+   * when no USB readings are arriving (without inserting fake/0°C readings or going backward).
    */
   syncWallClock(nowMs: number): RoastSnapshot {
     let lastAutoEvent: AutoEventNotice | null = null;
@@ -1010,6 +1220,17 @@ export class RoastEngine {
       }
     }
 
+    // Advance active BBP monotonically (never negative or backward, e.g. under MOCK 5x/10x)
+    if (this.activeBbp && this.state !== 'ROASTING' && Number.isFinite(nowMs)) {
+      const effectiveMs = Math.max(this.activeBbp.lastMs, nowMs);
+      const bbpElapsedSec = (effectiveMs - this.activeBbp.startMs) / 1000;
+      if (bbpElapsedSec > BBP_MAX_DURATION_SEC) {
+        this.activeBbp = null;
+      } else {
+        this.activeBbp.lastMs = effectiveMs;
+      }
+    }
+
     const snap = this.buildSnapshot({
       autoDroppedThisSample: false,
       lastAutoEvent,
@@ -1030,6 +1251,7 @@ export class RoastEngine {
   }
 
   stopRoast(): void {
+    // STOP never starts a BBP timer; only DROP starts BBP.
     this.state = 'IDLE';
     this.chargeTimestampMs = null;
     this.dropTimestampMs = null;
@@ -1046,10 +1268,15 @@ export class RoastEngine {
     this.resetPostFcTrackers();
     this.postGapStartTimeSec = null;
     this.recoveryGraceUntilTimeSec = null;
+    this.lockedBbp = null;
+    this.batchReferenceMeta = null;
   }
 
   resetForNewRoast(): void {
+    // Keep `activeBbp` running across NEW ROAST into preheat of next batch!
+    const preservedBbp = this.activeBbp;
     this.stopRoast();
+    this.activeBbp = preservedBbp;
   }
 
   addNote(text: string): RoastNote | null {
@@ -1088,6 +1315,7 @@ export class RoastEngine {
 
       if (type === 'DROP') {
         this.dropTimestampMs = null;
+        this.activeBbp = null;
         this.state = 'ROASTING';
         if (this.chargeTimestampMs !== null && this.lastTimestampMs !== null) {
           this.elapsedSec = Math.max(
@@ -1099,7 +1327,7 @@ export class RoastEngine {
         this.fcReminderActive = false;
         this.resetPostFcTrackers();
       } else if (type === 'CHARGE') {
-        // Keep notes as requested by spec; clear curve & TP tracker.
+        // Keep notes as requested by spec; clear curve, TP tracker, locked BBP & batch ref meta.
         this.state = 'IDLE';
         this.chargeTimestampMs = null;
         this.dropTimestampMs = null;
@@ -1114,6 +1342,8 @@ export class RoastEngine {
         this.resetPostFcTrackers();
         this.postGapStartTimeSec = null;
         this.recoveryGraceUntilTimeSec = null;
+        this.lockedBbp = null;
+        this.batchReferenceMeta = null;
       }
 
       return type;
@@ -1510,6 +1740,8 @@ export class RoastEngine {
       fcReminderActive: this.fcReminderActive,
       fcReminderTriggeredThisSample: flags.fcReminderTriggeredThisSample,
       coolingRemainingSec: this.getCoolingRemainingSec(),
+      activeBbp: this.getActiveBbpState(),
+      lockedBbp: this.lockedBbp ? { ...this.lockedBbp } : null,
     };
   }
 
@@ -1547,6 +1779,8 @@ export class RoastEngine {
       postFcHasDeclined: this.postFcHasDeclined,
       postGapStartTimeSec: this.postGapStartTimeSec,
       recoveryGraceUntilTimeSec: this.recoveryGraceUntilTimeSec,
+      lockedBbp: this.lockedBbp ? { ...this.lockedBbp } : null,
+      referenceMeta: this.batchReferenceMeta ? { ...this.batchReferenceMeta } : null,
       options: { ...this.options },
     };
   }
@@ -1594,6 +1828,8 @@ export class RoastEngine {
     this.postFcHasDeclined = Boolean(snap.postFcHasDeclined);
     this.postGapStartTimeSec = snap.postGapStartTimeSec ?? null;
     this.recoveryGraceUntilTimeSec = snap.recoveryGraceUntilTimeSec ?? null;
+    this.lockedBbp = snap.lockedBbp ? { ...snap.lockedBbp } : null;
+    this.batchReferenceMeta = snap.referenceMeta ? { ...snap.referenceMeta } : null;
     this.flickStartTimeSec = null;
     this.flickStartRor = null;
     this.prevPostFcRor = this.lastRor;
@@ -1643,8 +1879,8 @@ export class RoastEngine {
       }
     }
 
-    return {
-      version: 'v0.4.2',
+    const summary: RoastSummary = {
+      version: 'v0.5.0',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,
@@ -1655,5 +1891,16 @@ export class RoastEngine {
       notes: this.notes.map((n) => ({ ...n })),
       samples15s,
     };
+
+    if (this.lockedBbp) {
+      summary.bbp = { ...this.lockedBbp };
+    }
+    if (this.batchReferenceMeta) {
+      summary.referenceBatchId = this.batchReferenceMeta.referenceBatchId;
+      summary.referenceBatchLabel = this.batchReferenceMeta.referenceBatchLabel;
+      summary.referenceChargeTempC = this.batchReferenceMeta.referenceChargeTempC;
+    }
+
+    return summary;
   }
 }

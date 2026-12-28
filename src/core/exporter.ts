@@ -458,14 +458,25 @@ export function renderBatchChartPngBase64(
         }`
       : 'BERAT --';
 
-  const line2 = [
+  const refLabel = batch.referenceBatchLabel ?? batch.summary.referenceBatchLabel;
+  const bbp = batch.bbp ?? batch.summary.bbp;
+  const bbpPart = bbp
+    ? `BBP ${formatShortMmSs(bbp.durationSec)} · Min ${
+        bbp.minTempC !== null ? `${bbp.minTempC.toFixed(1)}°C` : '--'
+      } · Pulih ${bbp.recoverySec !== null ? formatShortMmSs(bbp.recoverySec) : '--'}`
+    : '';
+
+  const line2Raw = [
     weightPart,
-    batch.meta.originProcess ? `ORIGIN ${truncateText(batch.meta.originProcess, 24)}` : '',
+    batch.meta.originProcess ? `ORIGIN ${truncateText(batch.meta.originProcess, 22)}` : '',
     batch.meta.rating !== null ? `RATING ${batch.meta.rating}/5` : '',
-    batch.meta.machineProfile ? `MESIN ${truncateText(batch.meta.machineProfile, 26)}` : '',
+    batch.meta.machineProfile ? `MESIN ${truncateText(batch.meta.machineProfile, 22)}` : '',
+    refLabel ? `REF ${truncateText(refLabel, 24)}` : '',
+    bbpPart,
   ]
     .filter(Boolean)
     .join('   |   ');
+  const line2 = truncateText(line2Raw, 155);
 
   const notesJoined = [
     batch.summary.notes.length > 0
@@ -481,7 +492,7 @@ export function renderBatchChartPngBase64(
   outCtx.fillText(line1, 40, footerTop + 34);
 
   outCtx.fillStyle = palette.footerAccent;
-  outCtx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  outCtx.font = '600 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   outCtx.fillText(line2, 40, footerTop + 66);
 
   if (notesJoined) {

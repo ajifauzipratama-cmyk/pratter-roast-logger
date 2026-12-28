@@ -10,7 +10,11 @@ import {
   createDefaultBatchMetadata,
   generateNextBatchCode,
 } from './core/batchMath.ts';
-import type { ActiveSessionDraft, BatchRecord } from './core/batchTypes.ts';
+import type {
+  ActiveSessionDraft,
+  BatchRecord,
+  PersistedActiveBbp,
+} from './core/batchTypes.ts';
 import {
   buildAllBatchesJson,
   buildBatchCsv,
@@ -60,9 +64,12 @@ import {
 import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.4.2';
+const APP_VERSION = 'v0.5.0';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
+const ACTIVE_REF_STORAGE_KEY = 'roast_studio_active_ref_id';
+const ACTIVE_BBP_STORAGE_KEY = 'roast_studio_active_bbp.v1';
 const DRAFT_SAVE_INTERVAL_MS = 5000;
+const BBP_MAX_DURATION_MS = 2700 * 1000;
 
 const isAndroidNative =
   Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -158,9 +165,146 @@ let draftWriteInFlight = false;
 let lastDraftSaveMs = 0;
 let lastLiveReadingWallMs = 0;
 let memoryFallbackWarned = false;
+let activeReferenceBatch: BatchRecord | null = null;
+let lastPersistedBbpSig = '';
 
 const audioAlert = new AudioAlertManager(currentConfig.audioAlertEnabled);
 const roastEngine = new RoastEngine(extractEngineOptions(currentConfig));
+
+function getReferenceLabel(batch: BatchRecord): string {
+  return batch.meta.beanName.trim() || batch.meta.batchCode;
+}
+
+function saveActiveRefId(id: string | null): void {
+  try {
+    if (id) {
+      window.localStorage.setItem(ACTIVE_REF_STORAGE_KEY, id);
+    } else {
+      window.localStorage.removeItem(ACTIVE_REF_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors safely.
+  }
+}
+
+function loadActiveRefId(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_REF_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function applyActiveReference(batch: BatchRecord | null): void {
+  activeReferenceBatch = batch;
+  saveActiveRefId(batch?.id ?? null);
+  if (batch) {
+    const chgEv = batch.summary.events.find((e) => e.type === 'CHARGE');
+    roastEngine.setActiveReferenceMeta({
+      referenceBatchId: batch.id,
+      referenceBatchLabel: getReferenceLabel(batch),
+      referenceChargeTempC: chgEv ? chgEv.bt : null,
+    });
+  } else {
+    roastEngine.setActiveReferenceMeta(null);
+  }
+  loggerView.setReferenceBatch(batch);
+  historyView.setActiveReferenceId(batch?.id ?? null);
+  reportModal.setActiveReferenceId(batch?.id ?? null);
+  loggerView.setSnapshot(roastEngine.getSnapshot());
+}
+
+async function revalidateActiveReference(): Promise<void> {
+  const savedId = loadActiveRefId();
+  if (!savedId) {
+    applyActiveReference(null);
+    return;
+  }
+  try {
+    const found = await getBatch(savedId);
+    applyActiveReference(found ?? null);
+  } catch {
+    applyActiveReference(null);
+  }
+}
+
+/**
+ * Persists activeBbp to localStorage ONLY on state transitions (DROP/undo/CHARGE/clearBbp/mode switch)
+ * or when `minTempC` sets a new lower minimum — never every second.
+ */
+function syncPersistedBbp(forceClear = false): void {
+  const bbp = forceClear ? null : roastEngine.getActiveBbpState();
+  const sig = bbp
+    ? `${sourceMode}|${bbp.startMs}|${bbp.minTempC ?? 'n'}|${bbp.minTempAtSec ?? 'n'}`
+    : '';
+  if (sig === lastPersistedBbpSig) {
+    return;
+  }
+  lastPersistedBbpSig = sig;
+  try {
+    if (!bbp) {
+      window.localStorage.removeItem(ACTIVE_BBP_STORAGE_KEY);
+      return;
+    }
+    const payload: PersistedActiveBbp = {
+      mode: sourceMode,
+      startMs: bbp.startMs,
+      startTempC: bbp.startTempC,
+      minTempC: bbp.minTempC,
+      minTempAtSec: bbp.minTempAtSec,
+    };
+    window.localStorage.setItem(ACTIVE_BBP_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors safely.
+  }
+}
+
+function restorePersistedBbpOnStartup(): void {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_BBP_STORAGE_KEY);
+    if (!raw) {
+      return;
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedActiveBbp>;
+    const nowMs = Date.now();
+    if (
+      !parsed ||
+      parsed.mode !== sourceMode ||
+      typeof parsed.startMs !== 'number' ||
+      !Number.isFinite(parsed.startMs) ||
+      nowMs < parsed.startMs ||
+      nowMs - parsed.startMs > BBP_MAX_DURATION_MS
+    ) {
+      window.localStorage.removeItem(ACTIVE_BBP_STORAGE_KEY);
+      return;
+    }
+    const ok = roastEngine.restoreActiveBbp(
+      {
+        startMs: parsed.startMs,
+        startTempC:
+          typeof parsed.startTempC === 'number' ? parsed.startTempC : null,
+        minTempC: typeof parsed.minTempC === 'number' ? parsed.minTempC : null,
+        minTempAtSec:
+          typeof parsed.minTempAtSec === 'number' ? parsed.minTempAtSec : null,
+      },
+      nowMs,
+    );
+    if (ok) {
+      const restored = roastEngine.getActiveBbpState();
+      lastPersistedBbpSig = restored
+        ? `${sourceMode}|${restored.startMs}|${restored.minTempC ?? 'n'}|${restored.minTempAtSec ?? 'n'}`
+        : '';
+    } else {
+      window.localStorage.removeItem(ACTIVE_BBP_STORAGE_KEY);
+    }
+  } catch {
+    try {
+      window.localStorage.removeItem(ACTIVE_BBP_STORAGE_KEY);
+    } catch {
+      // Ignore.
+    }
+  }
+}
 
 function notifyMemoryFallbackIfNeeded(): void {
   if (!memoryFallbackWarned && isUsingMemoryFallback()) {
@@ -291,6 +435,7 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
     );
     const iso = now.toISOString();
     const id = `batch_${now.getTime()}_${Math.random().toString(36).slice(2, 8)}`;
+    const summary = roastEngine.getRoastSummary();
     const record: BatchRecord = {
       id,
       schemaVersion: 1,
@@ -299,8 +444,16 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
       updatedAtIso: iso,
       sourceMode,
       meta: createDefaultBatchMetadata(batchCode, getPresetLabel(currentConfig.presetId)),
-      summary: roastEngine.getRoastSummary(),
+      summary,
       points: roastEngine.getFullPoints(),
+      ...(summary.referenceBatchId
+        ? {
+            referenceBatchId: summary.referenceBatchId,
+            referenceBatchLabel: summary.referenceBatchLabel,
+            referenceChargeTempC: summary.referenceChargeTempC ?? null,
+          }
+        : {}),
+      ...(summary.bbp ? { bbp: { ...summary.bbp } } : {}),
     };
 
     await saveBatch(record);
@@ -317,7 +470,10 @@ async function finalizeAndOpenReport(openModal = true): Promise<void> {
       void refreshHistoryView();
     }
     if (openModal) {
-      reportModal.open(record, { fromHistory: false });
+      reportModal.open(record, {
+        fromHistory: false,
+        isActiveReference: activeReferenceBatch?.id === record.id,
+      });
     }
   } catch (err) {
     const info = getErrorInfo(err);
@@ -416,6 +572,7 @@ function handleReadingFromSource(
     et: reading.et,
     timestampMs,
   });
+  syncPersistedBbp();
   loggerView.setSnapshot(snapshot);
   audioAlert.checkSnapshot(snapshot, timestampMs);
 
@@ -526,6 +683,9 @@ const settingsModal = createSettingsModal({
 const reportModal = createReportModal({
   async onSaveMetadata(updated) {
     await saveBatch(updated);
+    if (activeReferenceBatch && activeReferenceBatch.id === updated.id) {
+      applyActiveReference(updated);
+    }
     notifyMemoryFallbackIfNeeded();
     if (activeScreen === 'history') {
       await refreshHistoryView();
@@ -570,9 +730,23 @@ const reportModal = createReportModal({
     if (currentFinishedBatchId === id) {
       currentFinishedBatchId = null;
     }
+    if (activeReferenceBatch?.id === id || loadActiveRefId() === id) {
+      applyActiveReference(null);
+    }
     void refreshBaselineDeFromHistory();
     await refreshHistoryView();
     loggerView.showToast('Batch berhasil dihapus dari perangkat.', 'warn');
+  },
+  onSetReference(batch) {
+    applyActiveReference(batch);
+    loggerView.showToast(
+      `Referensi aktif: ${getReferenceLabel(batch)}`,
+      'info',
+    );
+  },
+  onClearReference() {
+    applyActiveReference(null);
+    loggerView.showToast('Kurva referensi dilepas.', 'info');
   },
 });
 
@@ -588,12 +762,41 @@ const historyView = createHistoryView(historyContainer, {
           historyView.showMessage('Data batch tidak ditemukan.', 'error');
           return;
         }
-        reportModal.open(record, { fromHistory: true });
+        reportModal.open(record, {
+          fromHistory: true,
+          isActiveReference: activeReferenceBatch?.id === record.id,
+        });
       } catch (err) {
         const info = getErrorInfo(err);
         historyView.showMessage(`Gagal membuka batch: ${info.message}`, 'error');
       }
     })();
+  },
+  onSetReference(id) {
+    void (async () => {
+      try {
+        const record = await getBatch(id);
+        if (!record) {
+          historyView.showMessage('Batch referensi tidak ditemukan.', 'error');
+          return;
+        }
+        applyActiveReference(record);
+        historyView.showMessage(
+          `Referensi aktif: ${getReferenceLabel(record)}`,
+          'info',
+        );
+      } catch (err) {
+        const info = getErrorInfo(err);
+        historyView.showMessage(
+          `Gagal memuat referensi: ${info.message}`,
+          'error',
+        );
+      }
+    })();
+  },
+  onClearReference() {
+    applyActiveReference(null);
+    historyView.showMessage('Kurva referensi dilepas.', 'info');
   },
   onBackupAllJson() {
     void (async () => {
@@ -634,6 +837,10 @@ function switchSourceMode(): void {
     return;
   }
 
+  // Always clear BBP when switching LIVE <-> MOCK so simulation and live BBP never mix.
+  roastEngine.clearBbp();
+  syncPersistedBbp(true);
+
   if (sourceMode === 'LIVE') {
     serialClient.cancelAutoReconnect();
     audioAlert.resetUsbDisconnectAlert();
@@ -653,6 +860,7 @@ function switchSourceMode(): void {
       'info',
     );
   }
+  loggerView.setSnapshot(roastEngine.getSnapshot());
   syncSourceStatus();
 }
 
@@ -710,7 +918,10 @@ const loggerView = createLoggerView(loggerContainer, {
             loggerView.showToast('Laporan batch tidak ditemukan.', 'warn');
             return;
           }
-          reportModal.open(record, { fromHistory: false });
+          reportModal.open(record, {
+            fromHistory: false,
+            isActiveReference: activeReferenceBatch?.id === record.id,
+          });
         } catch (err) {
           const info = getErrorInfo(err);
           loggerView.showToast(`Gagal membuka laporan: ${info.message}`, 'error');
@@ -728,6 +939,16 @@ const loggerView = createLoggerView(loggerContainer, {
           loggerView.showToast(`Sambung ulang gagal: ${info.message}`, 'error');
         }
       })();
+    },
+    onClearReference() {
+      applyActiveReference(null);
+      loggerView.showToast('Kurva referensi dilepas.', 'info');
+    },
+    onClearBbp() {
+      roastEngine.clearBbp();
+      syncPersistedBbp(true);
+      loggerView.setSnapshot(roastEngine.getSnapshot());
+      loggerView.showToast('Timer BBP direset.', 'info');
     },
     onPrimaryAction() {
       audioAlert.unlock();
@@ -753,6 +974,7 @@ const loggerView = createLoggerView(loggerContainer, {
             );
             return;
           }
+          syncPersistedBbp();
           loggerView.showToast('CHARGE tercatat!', 'info');
           void persistDraft(true);
           break;
@@ -776,6 +998,7 @@ const loggerView = createLoggerView(loggerContainer, {
         }
         case 'DROP':
           if (roastEngine.markDrop(sourceMode === 'LIVE' ? Date.now() : undefined)) {
+            syncPersistedBbp();
             const after = roastEngine.getSnapshot();
             loggerView.showToast(
               after.state === 'COOLING'
@@ -801,6 +1024,7 @@ const loggerView = createLoggerView(loggerContainer, {
           lastHandledAutoEventId = 0;
           resetBatchTracking();
           roastEngine.resetForNewRoast();
+          syncPersistedBbp();
           void clearDraft().catch(() => undefined);
           if (sourceMode === 'MOCK') {
             mockSerial.resetToPreheat();
@@ -822,6 +1046,7 @@ const loggerView = createLoggerView(loggerContainer, {
         audioAlert.resetPostFcGuards();
       } else if (undone === 'DROP') {
         resetBatchTracking();
+        syncPersistedBbp();
       } else if (undone === 'CHARGE') {
         audioAlert.resetSession();
         lastHandledAutoEventId = 0;
@@ -853,6 +1078,7 @@ const loggerView = createLoggerView(loggerContainer, {
       lastHandledAutoEventId = 0;
       resetBatchTracking();
       roastEngine.stopRoast();
+      syncPersistedBbp();
       void clearDraft().catch(() => undefined);
       if (sourceMode === 'MOCK') {
         mockSerial.resetToPreheat();
@@ -1143,6 +1369,8 @@ async function connectDevice(device: SerialDeviceInfo): Promise<void> {
     await serialClient.connect(device.deviceId);
     const st = roastEngine.getSnapshot().state;
     if (sourceMode !== 'LIVE' && st !== 'ROASTING' && st !== 'COOLING') {
+      roastEngine.clearBbp();
+      syncPersistedBbp(true);
       mockSerial.stopPolling();
       sourceMode = 'LIVE';
       syncSourceStatus();
@@ -1153,26 +1381,36 @@ async function connectDevice(device: SerialDeviceInfo): Promise<void> {
 }
 
 // Initial bootstrap
+restorePersistedBbpOnStartup();
 loggerView.setSnapshot(roastEngine.getSnapshot());
 syncSourceStatus();
+void revalidateActiveReference();
 void refreshBaselineDeFromHistory();
 void checkCrashRecovery();
 
-// Wall-clock ticker: keeps ROASTING timer and COOLING countdown moving if USB drops.
+// Wall-clock ticker: keeps ROASTING timer, COOLING countdown, and active BBP moving smoothly.
 setInterval(() => {
-  if (sourceMode !== 'LIVE') {
-    return;
-  }
   const current = roastEngine.getSnapshot();
-  if (current.state !== 'ROASTING' && current.state !== 'COOLING') {
-    return;
+  const hasActiveBbp = current.activeBbp !== null && current.state !== 'ROASTING';
+
+  if (sourceMode === 'LIVE') {
+    const isRoastOrCooling =
+      current.state === 'ROASTING' || current.state === 'COOLING';
+    const liveStale = Date.now() - lastLiveReadingWallMs >= 1200;
+    if (!(hasActiveBbp || (isRoastOrCooling && liveStale))) {
+      return;
+    }
+  } else {
+    // In MOCK mode, only tick BBP when mockSerial is NOT actively polling (avoids fighting 5x/10x clock).
+    if (!hasActiveBbp || mockSerial.getState() === 'POLLING') {
+      return;
+    }
   }
-  if (Date.now() - lastLiveReadingWallMs < 1200) {
-    return;
-  }
+
   const snap = roastEngine.syncWallClock(Date.now());
+  syncPersistedBbp();
   loggerView.setSnapshot(snap);
-  if (snap.state === 'FINISHED') {
+  if (snap.state === 'FINISHED' && current.state === 'COOLING') {
     void finalizeAndOpenReport(true);
   }
 }, 1000);

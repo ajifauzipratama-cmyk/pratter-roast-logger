@@ -3,8 +3,11 @@ import {
   calculatePhaseAvgRor,
   calculatePhaseDurations,
   calculateWeightLossPct,
+  computeReferenceDeviation,
   createDefaultBatchMetadata,
+  estimateReferenceTimeAtBt,
   generateNextBatchCode,
+  interpolateReferenceBtAt,
 } from '../src/core/batchMath.ts';
 import {
   buildAllBatchesJson,
@@ -26,7 +29,7 @@ function makeSampleBatch(overrides = {}) {
   const base = {
     id: 'batch_test_1',
     schemaVersion: 1,
-    appVersion: 'v0.4.2',
+    appVersion: 'v0.5.0',
     createdAtIso: '2026-12-26T08:30:00.000Z',
     updatedAtIso: '2026-12-26T08:45:00.000Z',
     sourceMode: 'LIVE',
@@ -42,7 +45,7 @@ function makeSampleBatch(overrides = {}) {
       cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
     },
     summary: {
-      version: 'v0.4.2',
+      version: 'v0.5.0',
       exportedAtIso: '2026-12-26T08:45:00.000Z',
       targetDtrPct: 18,
       rorWindowSec: 30,
@@ -124,7 +127,17 @@ test('escapeCsvCell and buildBatchFilename handle special characters safely', ()
 });
 
 test('buildBatchCsv emits metadata headers, data rows, and RFC 4180 escaping', () => {
-  const batch = makeSampleBatch();
+  const batch = makeSampleBatch({
+    referenceBatchLabel: 'Ethiopia Ref',
+    bbp: {
+      durationSec: 252,
+      startTempC: 208.5,
+      minTempC: 162.4,
+      minTempAtSec: 114,
+      recoverySec: 138,
+      chargeTempC: 205.0,
+    },
+  });
   const csv = buildBatchCsv(batch);
 
   assert.ok(csv.includes('Batch Code,20261226-01'));
@@ -132,6 +145,8 @@ test('buildBatchCsv emits metadata headers, data rows, and RFC 4180 escaping', (
   assert.ok(csv.includes('Cupping Notes,"Floral, citrus\nClean finish ""sweet"""'));
   assert.ok(csv.includes('Weight Loss (%),14.5'));
   assert.ok(csv.includes('DTR (%),20'));
+  assert.ok(csv.includes('Reference,Ethiopia Ref'));
+  assert.ok(csv.includes('BBP,04:12 | Min 162.4C | Recovery 02:18'));
   assert.ok(csv.includes('time_sec,time_mmss,bt_c,et_c,ror_c_min,event,note'));
   assert.ok(csv.includes('0.0,00:00,205.0,,,CHARGE*,'));
   assert.ok(csv.includes('80.0,01:20,102.4,,2.1,TP*,'));
@@ -143,7 +158,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   const b1 = makeSampleBatch();
   const singleParsed = JSON.parse(buildBatchJson(b1));
   assert.equal(singleParsed.schemaVersion, 1);
-  assert.equal(singleParsed.appVersion, 'v0.4.2');
+  assert.equal(singleParsed.appVersion, 'v0.5.0');
   assert.equal(singleParsed.meta.weightLossPct, 14.5);
   assert.equal(singleParsed.points.length, 4);
 
@@ -152,7 +167,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   );
   assert.equal(backupParsed.exportType, 'full_backup');
   assert.equal(backupParsed.schemaVersion, 1);
-  assert.equal(backupParsed.appVersion, 'v0.4.2');
+  assert.equal(backupParsed.appVersion, 'v0.5.0');
   assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
   assert.equal(backupParsed.batchCount, 1);
   assert.equal(backupParsed.batches[0].id, b1.id);
@@ -246,6 +261,85 @@ test('calculatePhaseAvgRor returns null safely for missing events or non-positiv
     ],
   });
   assert.deepEqual(zeroDur, { dry: null, mid: 22.5, dev: null });
+});
+
+// v0.5.0 Reference Curve math tests
+test('interpolateReferenceBtAt handles linear interpolation, out-of-range, exact gap point, and gap span', () => {
+  const pts = [
+    { timeSec: 0, bt: 205.0, et: null, ror: null },
+    { timeSec: 60, bt: 120.0, et: null, ror: null },
+    { timeSec: 100, bt: 140.0, et: null, ror: 12.0 },
+    { timeSec: 120, bt: 150.0, et: null, ror: 10.0, gapBefore: true },
+    { timeSec: 140, bt: 160.0, et: null, ror: 10.0 },
+  ];
+
+  // Exact linear interpolation
+  assert.equal(interpolateReferenceBtAt(pts, 80), 130);
+  // Out of range
+  assert.equal(interpolateReferenceBtAt(pts, -1), null);
+  assert.equal(interpolateReferenceBtAt(pts, 150), null);
+  // Strictly inside gapBefore segment => null
+  assert.equal(interpolateReferenceBtAt(pts, 110), null);
+  // Exact match on a point with gapBefore: true => returns its BT
+  assert.equal(interpolateReferenceBtAt(pts, 120), 150);
+  // Valid segment after gap
+  assert.equal(interpolateReferenceBtAt(pts, 130), 155);
+});
+
+test('estimateReferenceTimeAtBt & computeReferenceDeviation ignore pre-TP drop, flat segments, and gaps', () => {
+  const pts = [
+    { timeSec: 0, bt: 205.0, et: null, ror: null }, // Descending pre-TP (must be ignored!)
+    { timeSec: 40, bt: 150.0, et: null, ror: null }, // Descending pre-TP (must be ignored!)
+    { timeSec: 80, bt: 100.0, et: null, ror: null }, // TP at 80s
+    { timeSec: 100, bt: 110.0, et: null, ror: 10.0 },
+    { timeSec: 110, bt: 110.0, et: null, ror: 0.0 }, // Flat segment (no division by zero!)
+    { timeSec: 130, bt: 130.0, et: null, ror: 12.0, gapBefore: true }, // Gap crossing skipped
+    { timeSec: 150, bt: 150.0, et: null, ror: 12.0 },
+    { timeSec: 170, bt: 170.0, et: null, ror: 12.0 },
+  ];
+
+  // Missing refTpTimeSec => null
+  assert.equal(estimateReferenceTimeAtBt(pts, 150, null, 170), null);
+  // Inside gap rising segment (110..130) => null (never cross gapBefore)
+  assert.equal(estimateReferenceTimeAtBt(pts, 120, 80, 170), null);
+  // Flat segment exact match => returns p1.timeSec without NaN/div0
+  assert.equal(estimateReferenceTimeAtBt(pts, 110, 80, 170), 100);
+  // Normal post-TP rising crossing ignores pre-TP 150°C at 40s!
+  assert.equal(estimateReferenceTimeAtBt(pts, 150, 80, 170), 150);
+  assert.equal(estimateReferenceTimeAtBt(pts, 160, 80, 170), 160);
+
+  // Pre-TP live: deltaBtC computed, deltaTimeSec MUST be null
+  const preTpDev = computeReferenceDeviation({
+    elapsedSec: 40,
+    liveBt: 151.4,
+    hasTp: false,
+    refPoints: pts,
+    refTpTimeSec: 80,
+    refDropTimeSec: 170,
+  });
+  assert.deepEqual(preTpDev, { deltaBtC: 1.4, deltaTimeSec: null });
+
+  // Faster than reference: live reaches 160°C at 154s (ref reaches 160°C at 160s) => deltaTimeSec = -6
+  const fasterDev = computeReferenceDeviation({
+    elapsedSec: 154,
+    liveBt: 160.0,
+    hasTp: true,
+    refPoints: pts,
+    refTpTimeSec: 80,
+    refDropTimeSec: 170,
+  });
+  assert.deepEqual(fasterDev, { deltaBtC: 6.0, deltaTimeSec: -6 });
+
+  // Slower than reference: live reaches 150°C at 158s (ref reaches 150°C at 150s) => deltaTimeSec = +8
+  const slowerDev = computeReferenceDeviation({
+    elapsedSec: 158,
+    liveBt: 150.0,
+    hasTp: true,
+    refPoints: pts,
+    refTpTimeSec: 80,
+    refDropTimeSec: 170,
+  });
+  assert.deepEqual(slowerDev, { deltaBtC: -8.0, deltaTimeSec: 8 });
 });
 
 console.log(`\nAll ${passed} Exporter & BatchMath verification tests passed.`);

@@ -461,7 +461,7 @@ export function createSettingsModal(
   const aboutTitle = document.createElement('h3');
   aboutTitle.className =
     'text-xs font-semibold uppercase tracking-wider text-zinc-300';
-  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.4.2';
+  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.5.0';
 
   const safetyText = document.createElement('p');
   safetyText.className = 'leading-relaxed text-zinc-300';

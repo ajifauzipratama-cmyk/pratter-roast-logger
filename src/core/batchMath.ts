@@ -1,5 +1,5 @@
 import type { BatchMetadata } from './batchTypes.ts';
-import type { RoastSummary } from './roastEngine.ts';
+import type { RoastPoint, RoastSummary } from './roastEngine.ts';
 
 /**
  * Calculates weight loss percentage rounded to 1 decimal place.
@@ -170,4 +170,173 @@ export function calculatePhaseAvgRor(
     mid: computeSegmentAvgRor(de, fc ?? currentPoint),
     dev: computeSegmentAvgRor(fc, drop ?? currentPoint),
   };
+}
+
+export interface ReferenceDeviation {
+  deltaBtC: number | null;
+  deltaTimeSec: number | null;
+}
+
+/**
+ * Linearly interpolates reference BT at `timeSec`.
+ * - Skips invalid/non-finite points.
+ * - Returns exact `p.bt` when `timeSec === p.timeSec` (even if `p.gapBefore === true`).
+ * - Returns `null` when out of range or when `timeSec` falls strictly inside a `gapBefore: true` segment.
+ */
+export function interpolateReferenceBtAt(
+  refPoints: readonly RoastPoint[],
+  timeSec: number,
+): number | null {
+  if (!Number.isFinite(timeSec) || refPoints.length === 0) {
+    return null;
+  }
+
+  const valid: RoastPoint[] = [];
+  for (let i = 0; i < refPoints.length; i += 1) {
+    const p = refPoints[i];
+    if (p && Number.isFinite(p.timeSec) && Number.isFinite(p.bt)) {
+      valid.push(p);
+    }
+  }
+
+  if (valid.length === 0) {
+    return null;
+  }
+  if (timeSec < valid[0].timeSec || timeSec > valid[valid.length - 1].timeSec) {
+    return null;
+  }
+
+  for (let i = 0; i < valid.length; i += 1) {
+    const p = valid[i];
+    if (p.timeSec === timeSec) {
+      return p.bt;
+    }
+    if (i > 0) {
+      const prev = valid[i - 1];
+      if (prev.timeSec < timeSec && timeSec < p.timeSec) {
+        if (p.gapBefore) {
+          return null;
+        }
+        const dt = p.timeSec - prev.timeSec;
+        if (dt <= 0) {
+          return null;
+        }
+        const ratio = (timeSec - prev.timeSec) / dt;
+        return prev.bt + ratio * (p.bt - prev.bt);
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Estimates when the reference curve reached `targetBt` during the rising post-TP phase
+ * (`refTpTimeSec` up to `refDropTimeSec` if present).
+ * - Never crosses a `gapBefore: true` segment.
+ * - Prevents division by zero on flat segments (`p2.bt === p1.bt`).
+ */
+export function estimateReferenceTimeAtBt(
+  refPoints: readonly RoastPoint[],
+  targetBt: number,
+  refTpTimeSec: number | null | undefined,
+  refDropTimeSec?: number | null,
+): number | null {
+  if (
+    refTpTimeSec === null ||
+    refTpTimeSec === undefined ||
+    !Number.isFinite(refTpTimeSec) ||
+    !Number.isFinite(targetBt)
+  ) {
+    return null;
+  }
+
+  const rising: RoastPoint[] = [];
+  for (let i = 0; i < refPoints.length; i += 1) {
+    const p = refPoints[i];
+    if (!p || !Number.isFinite(p.timeSec) || !Number.isFinite(p.bt)) {
+      continue;
+    }
+    if (p.timeSec < refTpTimeSec) {
+      continue;
+    }
+    if (
+      refDropTimeSec !== null &&
+      refDropTimeSec !== undefined &&
+      Number.isFinite(refDropTimeSec) &&
+      p.timeSec > refDropTimeSec
+    ) {
+      continue;
+    }
+    rising.push(p);
+  }
+
+  if (rising.length < 2) {
+    return null;
+  }
+
+  for (let i = 1; i < rising.length; i += 1) {
+    const p1 = rising[i - 1];
+    const p2 = rising[i];
+    if (p2.gapBefore) {
+      continue;
+    }
+    if (p2.bt === p1.bt) {
+      if (targetBt === p1.bt) {
+        return p1.timeSec;
+      }
+      continue;
+    }
+    if (p2.bt > p1.bt && targetBt >= p1.bt && targetBt <= p2.bt) {
+      const ratio = (targetBt - p1.bt) / (p2.bt - p1.bt);
+      return p1.timeSec + ratio * (p2.timeSec - p1.timeSec);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes deviation of live BT and roast pace vs the active reference curve.
+ * - `deltaBtC`: positive = hotter than reference, negative = cooler.
+ * - `deltaTimeSec`: computed only when `hasTp === true`; negative = ahead/faster than reference.
+ */
+export function computeReferenceDeviation(params: {
+  elapsedSec: number;
+  liveBt: number | null;
+  hasTp: boolean;
+  refPoints: readonly RoastPoint[];
+  refTpTimeSec: number | null | undefined;
+  refDropTimeSec?: number | null;
+}): ReferenceDeviation {
+  const { elapsedSec, liveBt, hasTp, refPoints, refTpTimeSec, refDropTimeSec } =
+    params;
+
+  if (
+    liveBt === null ||
+    !Number.isFinite(liveBt) ||
+    !Number.isFinite(elapsedSec) ||
+    refPoints.length === 0
+  ) {
+    return { deltaBtC: null, deltaTimeSec: null };
+  }
+
+  const refBtAt = interpolateReferenceBtAt(refPoints, elapsedSec);
+  const deltaBtC =
+    refBtAt !== null ? Math.round((liveBt - refBtAt) * 10) / 10 : null;
+
+  let deltaTimeSec: number | null = null;
+  if (hasTp) {
+    const refTimeAtBt = estimateReferenceTimeAtBt(
+      refPoints,
+      liveBt,
+      refTpTimeSec,
+      refDropTimeSec,
+    );
+    if (refTimeAtBt !== null) {
+      deltaTimeSec = Math.round(elapsedSec - refTimeAtBt);
+    }
+  }
+
+  return { deltaBtC, deltaTimeSec };
 }

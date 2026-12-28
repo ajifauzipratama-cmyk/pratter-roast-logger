@@ -9,7 +9,9 @@ import {
 } from 'chart.js';
 import type { MockSpeed } from '../hardware/mockSerial.ts';
 import type { ConnectionState } from '../hardware/serial.ts';
-import type { RoastSnapshot } from '../core/roastEngine.ts';
+import { computeReferenceDeviation } from '../core/batchMath.ts';
+import type { BatchRecord } from '../core/batchTypes.ts';
+import type { RoastEvent, RoastPoint, RoastSnapshot } from '../core/roastEngine.ts';
 import {
   createChartScopePlugin,
   type ChartScopePluginState,
@@ -38,6 +40,8 @@ export interface LoggerViewHandlers {
   onOpenHistory: () => void;
   onOpenReport: () => void;
   onReconnect: () => void;
+  onClearReference: () => void;
+  onClearBbp: () => void;
   onPrimaryAction: () => void;
   onUndo: () => void;
   onAddNote: (text: string) => void;
@@ -56,6 +60,7 @@ export interface LoggerViewController {
   }) => void;
   setEnableEt: (enabled: boolean) => void;
   setTargetDtrPct: (pct: number) => void;
+  setReferenceBatch: (ref: BatchRecord | null) => void;
   setSnapshot: (snapshot: RoastSnapshot) => void;
   showToast: (message: string, tone?: 'info' | 'warn' | 'error') => void;
   resizeChart: () => void;
@@ -113,6 +118,15 @@ export function createLoggerView(
   let targetDtrPct = options.initialTargetDtrPct;
   let latestNotes: RoastSnapshot['notes'] = [];
 
+  // Cached active reference curve (populated from memory; zero per-second IndexedDB reads)
+  let activeRef: BatchRecord | null = null;
+  let refLabel = '';
+  let refChargeTempC: number | null = null;
+  let refTpTimeSec: number | null = null;
+  let refDropTimeSec: number | null = null;
+  let refPlottedPoints: RoastPoint[] = [];
+  let refMarkerEvents: RoastEvent[] = [];
+
   const scopeState: ChartScopePluginState = {
     theme: currentTheme,
     mode: 'live',
@@ -129,6 +143,7 @@ export function createLoggerView(
     isLiveRoasting: false,
     currentPoint: null,
     projectionEndLabel: null,
+    referenceEvents: [],
     fillBackground: false,
   };
 
@@ -179,6 +194,21 @@ export function createLoggerView(
     'font-mono-tech hidden rounded-md border border-cyan-500/60 bg-cyan-950/70 px-2.5 py-0.5 text-[11px] font-bold text-cyan-300';
   coolingPill.textContent = 'COOLING 15s';
 
+  const refIdlePill = document.createElement('div');
+  refIdlePill.className =
+    'font-mono-tech hidden items-center gap-1.5 rounded-md border border-sky-500/50 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-300';
+  const refIdleText = document.createElement('span');
+  refIdleText.className = 'max-w-[200px] truncate';
+  const refIdleClearBtn = document.createElement('button');
+  refIdleClearBtn.type = 'button';
+  refIdleClearBtn.className =
+    'cursor-pointer rounded px-1 text-xs font-bold text-sky-200 hover:bg-sky-500/25 hover:text-white';
+  refIdleClearBtn.textContent = '×';
+  refIdleClearBtn.title = 'Lepas kurva referensi';
+  refIdleClearBtn.setAttribute('aria-label', 'Lepas kurva referensi');
+  refIdleClearBtn.addEventListener('click', () => handlers.onClearReference());
+  refIdlePill.append(refIdleText, refIdleClearBtn);
+
   const connectUsbShortcutBtn = document.createElement('button');
   connectUsbShortcutBtn.type = 'button';
   connectUsbShortcutBtn.className =
@@ -203,6 +233,7 @@ export function createLoggerView(
     speedGroup,
     pourBeansBtn,
     coolingPill,
+    refIdlePill,
     connectUsbShortcutBtn,
     reconnectHeaderBtn,
     versionTag,
@@ -244,7 +275,12 @@ export function createLoggerView(
   etaValue.textContent = '--:--';
   etaWrap.append(etaLabel, etaValue);
 
-  headMetrics.append(dryMetric.wrap, midMetric.wrap, devMetric.wrap, etaWrap);
+  const deltaRefBadge = document.createElement('span');
+  deltaRefBadge.className =
+    'font-mono-tech hidden whitespace-nowrap rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-0.5 text-xs font-bold text-emerald-300';
+  deltaRefBadge.textContent = 'ΔRef --';
+
+  headMetrics.append(dryMetric.wrap, midMetric.wrap, devMetric.wrap, etaWrap, deltaRefBadge);
 
   // Right shortcuts + main timer
   const headRight = document.createElement('div');
@@ -473,7 +509,36 @@ export function createLoggerView(
 
   dtrCard.append(dtrTop, dtrCountdownEl, dtrSubEl, anomalyReasonEl);
 
-  sideCol.append(etCard, btCard, rorCard, estDeCard, estFcCard, dtrCard);
+  // Dynamic BBP Card (visible when activeBbp !== null and state !== 'ROASTING')
+  const bbpCard = document.createElement('div');
+  bbpCard.className =
+    'theme-panel hidden flex-col justify-center gap-1 rounded-lg border border-cyan-500/50 px-4 py-3';
+  const bbpTop = document.createElement('div');
+  bbpTop.className = 'flex items-center justify-between gap-2';
+  const bbpTitle = document.createElement('span');
+  bbpTitle.className = 'text-[11px] font-bold tracking-wider text-cyan-400';
+  bbpTitle.textContent = 'BBP · ANTAR BATCH';
+  const bbpClearBtn = document.createElement('button');
+  bbpClearBtn.type = 'button';
+  bbpClearBtn.className =
+    'cursor-pointer rounded border border-zinc-600/60 px-1.5 py-0.5 text-[11px] font-bold theme-text-muted hover:border-red-500/60 hover:text-red-300';
+  bbpClearBtn.textContent = '×';
+  bbpClearBtn.title = 'Lewati / reset timer BBP';
+  bbpClearBtn.setAttribute('aria-label', 'Reset timer BBP');
+  bbpClearBtn.addEventListener('click', () => handlers.onClearBbp());
+  bbpTop.append(bbpTitle, bbpClearBtn);
+
+  const bbpClockEl = document.createElement('div');
+  bbpClockEl.className = 'font-mono-tech text-3xl font-bold text-cyan-400';
+  bbpClockEl.textContent = 'BBP 00:00';
+
+  const bbpSubEl = document.createElement('div');
+  bbpSubEl.className = 'font-mono-tech text-xs theme-text-secondary';
+  bbpSubEl.textContent = 'Min -- · Pulih --';
+
+  bbpCard.append(bbpTop, bbpClockEl, bbpSubEl);
+
+  sideCol.append(etCard, btCard, rorCard, bbpCard, estDeCard, estFcCard, dtrCard);
   centerGrid.append(chartCol, sideCol);
 
   // ==================== SAFE-TOUCH FOOTER (min-h 60px) ====================
@@ -668,6 +733,7 @@ export function createLoggerView(
           label: 'BT (°C)',
           data: [] as Array<{ x: number; y: number | null }>,
           yAxisID: 'y',
+          order: 1,
           borderColor: '#38BDF8',
           backgroundColor: '#38BDF8',
           borderWidth: 2.5,
@@ -682,6 +748,7 @@ export function createLoggerView(
           label: 'ΔBT (RoR)',
           data: [] as Array<{ x: number; y: number | null }>,
           yAxisID: 'yRor',
+          order: 2,
           borderColor: '#F59E0B',
           backgroundColor: '#F59E0B',
           borderWidth: 2,
@@ -696,6 +763,7 @@ export function createLoggerView(
           label: 'ET (°C)',
           data: [] as Array<{ x: number; y: number | null }>,
           yAxisID: 'y',
+          order: 3,
           borderColor: '#F87171',
           backgroundColor: '#F87171',
           borderWidth: 1.8,
@@ -711,6 +779,7 @@ export function createLoggerView(
           label: 'Proyeksi',
           data: [] as Array<{ x: number; y: number }>,
           yAxisID: 'y',
+          order: 4,
           borderColor: '#94A3B8',
           borderDash: [6, 5],
           borderWidth: 1.6,
@@ -718,6 +787,38 @@ export function createLoggerView(
           pointHitRadius: 0,
           pointHoverRadius: 0,
           tension: 0,
+          parsing: false,
+        },
+        {
+          label: 'Ref BT',
+          data: [] as Array<{ x: number; y: number | null }>,
+          yAxisID: 'y',
+          order: 10,
+          borderColor: 'rgba(56, 189, 248, 0.36)',
+          borderDash: [5, 4],
+          borderWidth: 1.6,
+          pointRadius: 0,
+          pointHitRadius: 0,
+          pointHoverRadius: 0,
+          tension: 0.2,
+          spanGaps: false,
+          hidden: true,
+          parsing: false,
+        },
+        {
+          label: 'Ref ΔBT',
+          data: [] as Array<{ x: number; y: number | null }>,
+          yAxisID: 'yRor',
+          order: 11,
+          borderColor: 'rgba(245, 158, 11, 0.24)',
+          borderDash: [3, 4],
+          borderWidth: 1.2,
+          pointRadius: 0,
+          pointHitRadius: 0,
+          pointHoverRadius: 0,
+          tension: 0.25,
+          spanGaps: false,
+          hidden: true,
           parsing: false,
         },
       ],
@@ -746,13 +847,19 @@ export function createLoggerView(
               if (item.datasetIndex === 2 && !enableEt) {
                 return false;
               }
+              if ((item.datasetIndex === 4 || item.datasetIndex === 5) && !activeRef) {
+                return false;
+              }
               return true;
             },
           },
         },
         tooltip: {
           enabled: true,
-          filter: (item) => item.datasetIndex !== 3,
+          filter: (item) =>
+            item.datasetIndex !== 3 &&
+            item.datasetIndex !== 4 &&
+            item.datasetIndex !== 5,
           titleFont: {
             family: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
           },
@@ -838,8 +945,14 @@ export function createLoggerView(
 
     scopeState.theme = theme;
 
-    // Projection line contrast
+    // Projection and shadow reference line contrast
     chart.data.datasets[3].borderColor = isDark ? '#94A3B8' : '#64748B';
+    chart.data.datasets[4].borderColor = isDark
+      ? 'rgba(56, 189, 248, 0.36)'
+      : 'rgba(2, 132, 199, 0.34)';
+    chart.data.datasets[5].borderColor = isDark
+      ? 'rgba(245, 158, 11, 0.24)'
+      : 'rgba(217, 119, 6, 0.24)';
 
     const legendLabels = chart.options.plugins?.legend?.labels;
     if (legendLabels) {
@@ -896,6 +1009,75 @@ export function createLoggerView(
   function setTargetDtrPct(pct: number): void {
     targetDtrPct = pct;
     dtrTitle.textContent = `TARGET DTR ${pct}%`;
+  }
+
+  function setReferenceBatch(ref: BatchRecord | null): void {
+    activeRef = ref;
+    if (!ref) {
+      refLabel = '';
+      refChargeTempC = null;
+      refTpTimeSec = null;
+      refDropTimeSec = null;
+      refPlottedPoints = [];
+      refMarkerEvents = [];
+      scopeState.referenceEvents = [];
+      chart.data.datasets[4].data = [];
+      chart.data.datasets[5].data = [];
+      chart.data.datasets[4].hidden = true;
+      chart.data.datasets[5].hidden = true;
+      refIdlePill.classList.add('hidden');
+      refIdlePill.classList.remove('flex');
+      deltaRefBadge.classList.add('hidden');
+      chart.update('none');
+      return;
+    }
+
+    refLabel = ref.meta.beanName.trim() || ref.meta.batchCode;
+    const chgEv = ref.summary.events.find((e) => e.type === 'CHARGE');
+    const tpEv = ref.summary.events.find((e) => e.type === 'TP');
+    const dropEv = ref.summary.events.find((e) => e.type === 'DROP');
+    refChargeTempC = chgEv ? chgEv.bt : null;
+    refTpTimeSec = tpEv ? tpEv.timeSec : null;
+    refDropTimeSec = dropEv ? dropEv.timeSec : null;
+    refMarkerEvents = ref.summary.events.filter(
+      (e) => e.type === 'DRY_END' || e.type === 'FC_START' || e.type === 'DROP',
+    );
+    scopeState.referenceEvents = refMarkerEvents;
+
+    // Truncate reference plot strictly at refDropTimeSec (hide cooling tail)
+    refPlottedPoints =
+      refDropTimeSec !== null
+        ? ref.points.filter((p) => p.timeSec <= (refDropTimeSec as number))
+        : [...ref.points];
+
+    const refBtData: Array<{ x: number; y: number | null }> = [];
+    const refRorData: Array<{ x: number; y: number | null }> = [];
+    let prevPt: RoastPoint | null = null;
+    for (const pt of refPlottedPoints) {
+      const isGap =
+        Boolean(pt.gapBefore) || (prevPt !== null && pt.timeSec - prevPt.timeSec > 3.5);
+      if (isGap && prevPt !== null) {
+        const gapX = (prevPt.timeSec + 0.05) / 60;
+        refBtData.push({ x: gapX, y: null });
+        refRorData.push({ x: gapX, y: null });
+      }
+      const min = pt.timeSec / 60;
+      refBtData.push({ x: min, y: pt.bt });
+      if (pt.ror !== null && pt.ror >= 0) {
+        refRorData.push({ x: min, y: pt.ror });
+      }
+      prevPt = pt;
+    }
+
+    chart.data.datasets[4].data = refBtData;
+    chart.data.datasets[5].data = refRorData;
+    chart.data.datasets[4].hidden = false;
+    chart.data.datasets[5].hidden = false;
+    refIdleText.textContent =
+      refChargeTempC !== null
+        ? `Ref: ${refLabel} · CHG ${refChargeTempC.toFixed(1)}°C`
+        : `Ref: ${refLabel}`;
+    chart.update('none');
   }
 
   function setSourceStatus(params: {
@@ -1008,13 +1190,77 @@ export function createLoggerView(
     midMetric.val.textContent = midPct !== null ? `${midPct.toFixed(1)}%` : '--%';
     devMetric.val.textContent = devPct !== null ? `${devPct.toFixed(1)}%` : '--%';
 
-    // Hide all dynamic estimate/target cards before updating active one (ensures clean PREHEAT/IDLE state)
+    // Header IDLE reference pill
+    const showRefIdle = activeRef !== null && snapshot.state === 'IDLE';
+    refIdlePill.classList.toggle('hidden', !showRefIdle);
+    refIdlePill.classList.toggle('flex', showRefIdle);
+
+    // Header ROASTING ΔRef badge
+    if (activeRef !== null && snapshot.state === 'ROASTING') {
+      const hasTp = snapshot.events.some((e) => e.type === 'TP');
+      const dev = computeReferenceDeviation({
+        elapsedSec: snapshot.elapsedSec,
+        liveBt: snapshot.bt,
+        hasTp,
+        refPoints: refPlottedPoints,
+        refTpTimeSec,
+        refDropTimeSec,
+      });
+
+      if (dev.deltaBtC === null) {
+        deltaRefBadge.textContent = 'ΔRef --';
+        deltaRefBadge.className =
+          'font-mono-tech whitespace-nowrap rounded border border-zinc-600/70 bg-zinc-800/60 px-2 py-0.5 text-xs font-bold text-zinc-300';
+      } else {
+        const sign = dev.deltaBtC > 0 ? '+' : '';
+        const btText = `${sign}${dev.deltaBtC.toFixed(1)}°C`;
+        const timePart =
+          hasTp && dev.deltaTimeSec !== null
+            ? ` · ${dev.deltaTimeSec > 0 ? '+' : ''}${dev.deltaTimeSec}d`
+            : '';
+        deltaRefBadge.textContent = `ΔRef ${btText}${timePart}`;
+
+        const absBt = Math.abs(dev.deltaBtC);
+        if (absBt <= 1.5) {
+          deltaRefBadge.className =
+            'font-mono-tech whitespace-nowrap rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-0.5 text-xs font-bold text-emerald-300';
+        } else if (absBt <= 3.0) {
+          deltaRefBadge.className =
+            'font-mono-tech whitespace-nowrap rounded border border-amber-500/60 bg-amber-500/15 px-2 py-0.5 text-xs font-bold text-amber-300';
+        } else if (dev.deltaBtC > 3.0) {
+          deltaRefBadge.className =
+            'font-mono-tech whitespace-nowrap rounded border border-orange-500/60 bg-orange-500/20 px-2 py-0.5 text-xs font-bold text-orange-300';
+        } else {
+          deltaRefBadge.className =
+            'font-mono-tech whitespace-nowrap rounded border border-sky-500/60 bg-sky-500/20 px-2 py-0.5 text-xs font-bold text-sky-300';
+        }
+      }
+      deltaRefBadge.classList.remove('hidden');
+    } else {
+      deltaRefBadge.classList.add('hidden');
+    }
+
+    // Hide all dynamic estimate/target/BBP cards before updating active one (ensures clean PREHEAT/IDLE state)
+    bbpCard.classList.add('hidden');
+    bbpCard.classList.remove('flex');
     estDeCard.classList.add('hidden');
     estDeCard.classList.remove('flex');
     estFcCard.classList.add('hidden');
     estFcCard.classList.remove('flex');
     dtrCard.classList.add('hidden');
     dtrCard.classList.remove('flex');
+
+    // Show BBP card whenever BBP is active and NOT currently ROASTING
+    if (snapshot.activeBbp && snapshot.state !== 'ROASTING') {
+      const bbp = snapshot.activeBbp;
+      bbpCard.classList.remove('hidden');
+      bbpCard.classList.add('flex');
+      bbpClockEl.textContent = `BBP ${formatClock(bbp.durationSec)}`;
+      const minText = bbp.minTempC !== null ? `${bbp.minTempC.toFixed(1)}°C` : '--';
+      const recText =
+        bbp.recoverySec !== null ? formatClock(bbp.recoverySec) : '--';
+      bbpSubEl.textContent = `Min ${minText} · Pulih ${recText}`;
+    }
 
     // >DE / >FC / Target Drop countdown & right-panel dynamic card
     if (snapshot.dtrTarget) {
@@ -1221,12 +1467,17 @@ export function createLoggerView(
     });
 
     const yMax = maxTemp > 250 ? 300 : 280;
+    const refMaxSec =
+      refPlottedPoints.length > 0
+        ? refPlottedPoints[refPlottedPoints.length - 1].timeSec
+        : 0;
     const xMax = Math.max(
       12,
       Math.ceil(snapshot.elapsedSec / 60 + 1),
       projPts.length > 0
         ? Math.ceil(projPts[projPts.length - 1].timeSec / 60 + 0.5)
         : 0,
+      refMaxSec > 0 ? Math.ceil(refMaxSec / 60 + 0.5) : 0,
     );
 
     if (chart.options.scales?.y) {
@@ -1282,6 +1533,7 @@ export function createLoggerView(
     setSourceStatus,
     setEnableEt,
     setTargetDtrPct,
+    setReferenceBatch,
     setSnapshot,
     showToast,
     resizeChart() {

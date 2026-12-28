@@ -111,7 +111,7 @@ function runTx<T>(
 }
 
 function toListItem(record: BatchRecord): BatchListItem {
-  return {
+  const item: BatchListItem = {
     id: record.id,
     createdAtIso: record.createdAtIso,
     updatedAtIso: record.updatedAtIso,
@@ -119,6 +119,13 @@ function toListItem(record: BatchRecord): BatchListItem {
     meta: { ...record.meta },
     summary: cloneBatch(record.summary),
   };
+  const refId = record.referenceBatchId ?? record.summary.referenceBatchId;
+  const refLabel = record.referenceBatchLabel ?? record.summary.referenceBatchLabel;
+  const bbp = record.bbp ?? record.summary.bbp;
+  if (refId !== undefined) item.referenceBatchId = refId;
+  if (refLabel !== undefined) item.referenceBatchLabel = refLabel;
+  if (bbp !== undefined) item.bbp = cloneBatch(bbp);
+  return item;
 }
 
 function sortNewestFirst<T extends { createdAtIso: string }>(items: T[]): T[] {

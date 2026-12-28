@@ -71,9 +71,21 @@ export function buildBatchCsv(batch: BatchRecord): string {
     ['DTR (%)', summary.phases.devPct ?? ''].map(escapeCsvCell).join(','),
     ['Events', eventsSummary].map(escapeCsvCell).join(','),
     ['Cupping Notes', meta.cuppingNotes].map(escapeCsvCell).join(','),
-    '',
-    'time_sec,time_mmss,bt_c,et_c,ror_c_min,event,note',
   ];
+
+  const refLabel = batch.referenceBatchLabel ?? summary.referenceBatchLabel;
+  if (refLabel) {
+    lines.push(['Reference', refLabel].map(escapeCsvCell).join(','));
+  }
+  const bbp = batch.bbp ?? summary.bbp;
+  if (bbp) {
+    const bbpText = `${formatMmSs(bbp.durationSec)} | Min ${
+      bbp.minTempC !== null ? `${bbp.minTempC.toFixed(1)}C` : '--'
+    } | Recovery ${bbp.recoverySec !== null ? formatMmSs(bbp.recoverySec) : '--'}`;
+    lines.push(['BBP', bbpText].map(escapeCsvCell).join(','));
+  }
+
+  lines.push('', 'time_sec,time_mmss,bt_c,et_c,ror_c_min,event,note');
 
   // Map events and notes by nearest rounded second
   const eventsBySec = new Map<number, string[]>();
@@ -132,7 +144,7 @@ export function buildAllBatchesJson(
     {
       exportType: 'full_backup',
       schemaVersion: 1,
-      appVersion: 'v0.4.2',
+      appVersion: 'v0.5.0',
       exportedAtIso,
       batchCount: batches.length,
       batches,
