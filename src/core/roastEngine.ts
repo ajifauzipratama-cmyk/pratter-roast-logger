@@ -2034,7 +2034,7 @@ export class RoastEngine {
     }
 
     const summary: RoastSummary = {
-      version: 'v0.5.2',
+      version: 'v0.5.3',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,

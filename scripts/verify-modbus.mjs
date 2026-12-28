@@ -189,4 +189,43 @@ test('parseReadResponse rejects wrong length, slaveId, fc, and byteCount', () =>
   if (!bcRes.ok) assert.equal(bcRes.errorType, 'mismatch');
 });
 
+// 11. v0.5.3 distinct slave IDs (BT=1, ET=2) produce distinct CRC-valid frames and reject invalid slave IDs
+test('buildReadRequest generates distinct valid CRC frames for slaveId 1 and 2 and rejects invalid slave IDs', () => {
+  const reqBt = buildReadRequest(1, 4, 1000, 1);
+  const reqEt = buildReadRequest(2, 4, 1000, 1);
+  assert.equal(reqBt[0], 1);
+  assert.equal(reqEt[0], 2);
+  assert.notEqual(toHex(reqBt), toHex(reqEt));
+
+  const crcBt = crc16Modbus(reqBt, 6);
+  const crcEt = crc16Modbus(reqEt, 6);
+  assert.equal(reqBt[6], crcBt & 0xff);
+  assert.equal(reqBt[7], (crcBt >> 8) & 0xff);
+  assert.equal(reqEt[6], crcEt & 0xff);
+  assert.equal(reqEt[7], (crcEt >> 8) & 0xff);
+  assert.notEqual(crcBt, crcEt);
+
+  for (const invalidId of [0, -1, 248, 1.5, Number.NaN]) {
+    assert.throws(() => buildReadRequest(invalidId, 4, 1000, 1));
+  }
+});
+
+// 12. v0.5.3 parseReadResponse rejects both normal and 5-byte exception frames when slaveId mismatches expectedSlaveId
+test('parseReadResponse rejects normal and exception frames from wrong slaveId (e.g., request ID=2, reply ID=1)', () => {
+  const normalFromId1 = withCrc(new Uint8Array([0x01, 0x04, 0x02, 0x08, 0x00]));
+  const resNormal = parseReadResponse(normalFromId1, 2, 4, 1, true);
+  assert.equal(resNormal.ok, false);
+  if (!resNormal.ok) {
+    assert.equal(resNormal.errorType, 'mismatch');
+  }
+
+  const excFromId1 = withCrc(new Uint8Array([0x01, 0x84, 0x02]));
+  assert.equal(excFromId1.length, 5);
+  const resExc = parseReadResponse(excFromId1, 2, 4, 1, true);
+  assert.equal(resExc.ok, false);
+  if (!resExc.ok) {
+    assert.equal(resExc.errorType, 'mismatch');
+  }
+});
+
 console.log(`\nAll ${passed} Modbus/binary verification tests passed.`);

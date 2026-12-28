@@ -259,8 +259,14 @@ export function createDiagnosticView(
   btCard.className =
     'rounded-lg border border-sky-500/35 bg-[#0f1318] p-4';
   const btLabel = document.createElement('div');
-  btLabel.className = 'text-xs font-bold tracking-wider text-sky-400';
-  btLabel.textContent = 'BT (BEAN TEMP)';
+  btLabel.className = 'flex items-center justify-between gap-2 text-xs font-bold tracking-wider text-sky-400';
+  const btTitleSpan = document.createElement('span');
+  btTitleSpan.textContent = 'BT (BEAN TEMP)';
+  const btAddrBadge = document.createElement('span');
+  btAddrBadge.className =
+    'font-mono-tech rounded border border-sky-500/40 bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300';
+  btAddrBadge.textContent = 'ID=1 · @1000';
+  btLabel.append(btTitleSpan, btAddrBadge);
   const btDisplay = createInlineTempDisplay('text-sky-300');
   const btRawEl = document.createElement('div');
   btRawEl.className = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
@@ -273,7 +279,13 @@ export function createDiagnosticView(
     'rounded-lg border border-rose-500/35 bg-[#0f1318] p-4';
   const etLabel = document.createElement('div');
   etLabel.className = 'flex items-center justify-between gap-2 text-xs font-bold tracking-wider text-rose-400';
-  etLabel.textContent = 'ET (EXHAUST TEMP)';
+  const etTitleSpan = document.createElement('span');
+  etTitleSpan.textContent = 'ET (EXHAUST TEMP)';
+  const etAddrBadge = document.createElement('span');
+  etAddrBadge.className =
+    'font-mono-tech rounded border border-rose-500/40 bg-rose-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300';
+  etAddrBadge.textContent = 'OFF';
+  etLabel.append(etTitleSpan, etAddrBadge);
   const etDisplay = createInlineTempDisplay('text-rose-300');
   const etRawEl = document.createElement('div');
   etRawEl.className = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
@@ -601,15 +613,21 @@ export function createDiagnosticView(
     currentConfig = { ...cfg };
     presetSelect.value = cfg.presetId;
     serialSummaryEl.textContent = `${formatSerialLine(cfg)} · DIV /${cfg.divider} · ${cfg.signed ? 'int16' : 'uint16'} · Poll ${cfg.pollIntervalMs}ms · TO ${cfg.timeoutMs}ms`;
+    btAddrBadge.textContent = `ID=${cfg.btSlaveId} · @${cfg.btRegister}`;
+    etAddrBadge.textContent = cfg.enableEt
+      ? `ID=${cfg.etSlaveId} · @${cfg.etRegister}`
+      : 'OFF';
     mappingSummary.textContent = cfg.enableEt
-      ? `BT S${cfg.btSlaveId}:@${cfg.btRegister} | ET S${cfg.etSlaveId}:@${cfg.etRegister}`
-      : `BT S${cfg.btSlaveId}:@${cfg.btRegister} | ET: OFF`;
+      ? `BT ID=${cfg.btSlaveId}:@${cfg.btRegister} | ET ID=${cfg.etSlaveId}:@${cfg.etRegister} (${cfg.btSlaveId !== cfg.etSlaveId ? 'Dual-PID' : 'Single-ID'})`
+      : `BT ID=${cfg.btSlaveId}:@${cfg.btRegister} | ET: OFF`;
 
     etCard.classList.toggle('opacity-50', !cfg.enableEt);
     if (!cfg.enableEt) {
       etDisplay.numEl.textContent = '---.-';
+      etRawEl.className = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
       etRawEl.textContent = 'NONAKTIF (Single-Sensor BT)';
     } else if (etRawEl.textContent === 'NONAKTIF (Single-Sensor BT)') {
+      etRawEl.className = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
       etRawEl.textContent = 'RAW: --';
     }
   }
@@ -738,10 +756,12 @@ export function createDiagnosticView(
   }
 
   function setReading(reading: TemperatureReading | null): void {
+    const normalRawClass = 'font-mono-tech mt-1.5 text-xs text-zinc-400';
     if (!reading) {
       btDisplay.numEl.textContent = '---.-';
       btRawEl.textContent = 'RAW: --';
       etDisplay.numEl.textContent = '---.-';
+      etRawEl.className = normalRawClass;
       etRawEl.textContent = currentConfig.enableEt
         ? 'RAW: --'
         : 'NONAKTIF (Single-Sensor BT)';
@@ -759,12 +779,19 @@ export function createDiagnosticView(
     if (currentConfig.enableEt) {
       etDisplay.numEl.textContent =
         reading.et !== null ? reading.et.toFixed(1) : '---.-';
-      etRawEl.textContent =
-        reading.etRaw !== null
-          ? `RAW: ${reading.etRaw} (0x${(reading.etRaw & 0xffff).toString(16).toUpperCase().padStart(4, '0')})`
-          : 'RAW: --';
+      if (reading.etRaw !== null) {
+        etRawEl.className = normalRawClass;
+        etRawEl.textContent = `RAW: ${reading.etRaw} (0x${(reading.etRaw & 0xffff).toString(16).toUpperCase().padStart(4, '0')})`;
+      } else if (reading.bt !== null) {
+        etRawEl.className = 'font-mono-tech mt-1.5 text-xs text-amber-300/90';
+        etRawEl.textContent = `RAW: -- (ET ID=${currentConfig.etSlaveId} timeout/gagal)`;
+      } else {
+        etRawEl.className = normalRawClass;
+        etRawEl.textContent = 'RAW: --';
+      }
     } else {
       etDisplay.numEl.textContent = '---.-';
+      etRawEl.className = normalRawClass;
       etRawEl.textContent = 'NONAKTIF (Single-Sensor BT)';
     }
 

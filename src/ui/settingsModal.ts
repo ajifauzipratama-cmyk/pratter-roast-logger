@@ -395,10 +395,21 @@ export function createSettingsModal(
     { value: '3', label: '0x03 — Read Holding Registers' },
   ]);
 
-  const btSlaveInput = createNumberInput('cfg-bt-slave', 1, 247);
-  const btRegInput = createNumberInput('cfg-bt-reg', 0, 65535);
-  const etSlaveInput = createNumberInput('cfg-et-slave', 1, 247);
-  const etRegInput = createNumberInput('cfg-et-reg', 0, 65535);
+  function parseStrictInt(raw: string, min: number, max: number): number | null {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return null;
+    }
+    const num = Number(trimmed);
+    return Number.isInteger(num) && num >= min && num <= max ? num : null;
+  }
+
+  const btSlaveInput = createNumberInput('cfg-bt-slave', 1, 247, 1);
+  const btRegInput = createNumberInput('cfg-bt-reg', 0, 65535, 1);
+  const etSlaveInput = createNumberInput('cfg-et-slave', 1, 247, 1);
+  etSlaveInput.required = false;
+  etSlaveInput.placeholder = 'Ikuti BT';
+  const etRegInput = createNumberInput('cfg-et-reg', 0, 65535, 1);
 
   const dividerSelect = createSelect('cfg-divider', [
     { value: '1', label: '1 (contoh: 198)' },
@@ -434,7 +445,7 @@ export function createSettingsModal(
   const regTitle = document.createElement('span');
   regTitle.className =
     'text-xs font-semibold uppercase tracking-wider text-zinc-300';
-  regTitle.textContent = 'Pemetaan Register BT & ET';
+  regTitle.textContent = 'Pemetaan Slave ID & Register BT / ET';
 
   const swapBtn = document.createElement('button');
   swapBtn.type = 'button';
@@ -442,23 +453,39 @@ export function createSettingsModal(
     'cursor-pointer rounded border border-amber-500/50 bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/20';
   swapBtn.textContent = 'Tukar BT <-> ET';
   swapBtn.addEventListener('click', () => {
-    const tmpSlave = btSlaveInput.value;
-    const tmpReg = btRegInput.value;
-    btSlaveInput.value = etSlaveInput.value;
-    btRegInput.value = etRegInput.value;
-    etSlaveInput.value = tmpSlave;
-    etRegInput.value = tmpReg;
-    presetSelect.value = 'custom';
+    const btSlaveOk = parseStrictInt(btSlaveInput.value, 1, 247);
+    const etSlaveOk = parseStrictInt(etSlaveInput.value, 1, 247);
+    const btRegOk = parseStrictInt(btRegInput.value, 0, 65535);
+    const etRegOk = parseStrictInt(etRegInput.value, 0, 65535);
+    let swapped = false;
+    if (btSlaveOk !== null && etSlaveOk !== null) {
+      btSlaveInput.value = String(etSlaveOk);
+      etSlaveInput.value = String(btSlaveOk);
+      swapped = true;
+    }
+    if (btRegOk !== null && etRegOk !== null) {
+      btRegInput.value = String(etRegOk);
+      etRegInput.value = String(btRegOk);
+      swapped = true;
+    }
+    if (swapped) {
+      presetSelect.value = 'custom';
+    }
   });
 
   regHeader.append(regTitle, swapBtn);
 
   const regGrid = document.createElement('div');
   regGrid.className = 'grid grid-cols-2 gap-3 sm:grid-cols-4';
-  const etSlaveWrap = wrapField('ET Slave ID (1–247)', etSlaveInput);
+  const etSlaveWrap = wrapField('Slave ID ET (1–247)', etSlaveInput);
+  const etSlaveHint = document.createElement('p');
+  etSlaveHint.className = 'mt-1 text-[10px] leading-snug text-zinc-400';
+  etSlaveHint.textContent =
+    '1–247. Samakan dengan Slave ID BT jika pakai 1 PID/PLC. Kosongkan untuk mengikuti Slave ID BT.';
+  etSlaveWrap.append(etSlaveHint);
   const etRegWrap = wrapField('ET Register (0-based)', etRegInput);
   regGrid.append(
-    wrapField('BT Slave ID (1–247)', btSlaveInput),
+    wrapField('Slave ID BT (1–247)', btSlaveInput),
     wrapField('BT Register (0-based)', btRegInput),
     etSlaveWrap,
     etRegWrap,
@@ -466,6 +493,8 @@ export function createSettingsModal(
 
   function syncEtFieldHint(): void {
     const enabled = etToggle.input.checked;
+    etSlaveInput.disabled = !enabled;
+    etRegInput.disabled = !enabled;
     etSlaveWrap.classList.toggle('opacity-50', !enabled);
     etRegWrap.classList.toggle('opacity-50', !enabled);
   }
@@ -496,7 +525,7 @@ export function createSettingsModal(
   const aboutTitle = document.createElement('h3');
   aboutTitle.className =
     'text-xs font-semibold uppercase tracking-wider text-zinc-300';
-  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.5.2';
+  aboutTitle.textContent = 'Tentang & Keamanan · Roast Studio v0.5.3';
 
   const safetyText = document.createElement('p');
   safetyText.className = 'leading-relaxed text-zinc-300';
@@ -676,38 +705,57 @@ export function createSettingsModal(
     event.preventDefault();
     showError(null);
 
-    const btSlaveId = Number(btSlaveInput.value);
-    const btRegister = Number(btRegInput.value);
-    const etSlaveId = Number(etSlaveInput.value);
-    const etRegister = Number(etRegInput.value);
+    const btSlaveId = parseStrictInt(btSlaveInput.value, 1, 247);
+    const btRegister = parseStrictInt(btRegInput.value, 0, 65535);
+    const etSlaveRaw = etSlaveInput.value.trim();
+    const parsedEtSlave = parseStrictInt(etSlaveRaw, 1, 247);
+    const etRegRaw = etRegInput.value.trim();
+    const parsedEtReg = parseStrictInt(etRegRaw, 0, 65535);
+    const etEnabled = etToggle.input.checked;
     const pollIntervalMs = Number(pollInput.value);
     const timeoutMs = Number(timeoutInput.value);
     const turnaroundDelayMs = Number(turnaroundInput.value);
     const targetDtrPct = Number(targetDtrInput.value);
     const auto = readAutoFieldsFromInputs();
 
-    if (
-      !Number.isInteger(btSlaveId) ||
-      btSlaveId < 1 ||
-      btSlaveId > 247 ||
-      !Number.isInteger(etSlaveId) ||
-      etSlaveId < 1 ||
-      etSlaveId > 247
-    ) {
-      showError('Slave ID BT dan ET harus berupa bilangan bulat 1–247.');
+    if (btSlaveId === null) {
+      showError('Slave ID BT harus berupa bilangan bulat 1–247.');
       return;
     }
 
-    if (
-      !Number.isInteger(btRegister) ||
-      btRegister < 0 ||
-      btRegister > 65535 ||
-      !Number.isInteger(etRegister) ||
-      etRegister < 0 ||
-      etRegister > 65535
-    ) {
-      showError('Alamat register BT dan ET harus bilangan bulat 0–65535.');
+    let etSlaveId: number;
+    if (etEnabled) {
+      if (etSlaveRaw === '') {
+        etSlaveId = btSlaveId;
+      } else if (parsedEtSlave === null) {
+        showError(
+          'Slave ID ET harus berupa bilangan bulat 1–247 (atau kosongkan untuk mengikuti Slave ID BT).',
+        );
+        return;
+      } else {
+        etSlaveId = parsedEtSlave;
+      }
+    } else {
+      // Safeguard #1: preserve a valid saved etSlaveId even while ET toggle is OFF
+      etSlaveId = parsedEtSlave ?? btSlaveId;
+    }
+
+    if (btRegister === null) {
+      showError('Alamat register BT harus bilangan bulat 0–65535.');
       return;
+    }
+
+    let etRegister: number;
+    if (etEnabled) {
+      if (parsedEtReg === null) {
+        showError('Alamat register ET harus bilangan bulat 0–65535.');
+        return;
+      }
+      etRegister = parsedEtReg;
+    } else {
+      etRegister =
+        parsedEtReg ??
+        (etRegRaw === '' ? (activeSnapshot?.etRegister ?? 1000) : 1000);
     }
 
     if (!Number.isFinite(targetDtrPct) || targetDtrPct < 5 || targetDtrPct > 40) {

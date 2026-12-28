@@ -246,6 +246,32 @@ function readBool(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
+/**
+ * Strictly validates a Modbus RTU Slave ID (integer 1..247).
+ * Rejects 0 (broadcast), negatives, floats, NaN/Infinity, booleans, null/undefined,
+ * empty/whitespace strings, and non-digit strings — returning `fallback` instead.
+ */
+export function sanitizeSlaveId(value: unknown, fallback: number): number {
+  if (typeof value === 'number') {
+    if (Number.isInteger(value) && value >= 1 && value <= 247) {
+      return value;
+    }
+    return fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return fallback;
+    }
+    const parsed = Number(trimmed);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 247) {
+      return parsed;
+    }
+    return fallback;
+  }
+  return fallback;
+}
+
 export function getPresetConfig(
   presetId: PresetId,
   current?: ModbusConfig,
@@ -362,6 +388,9 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
     ),
   };
 
+  const btSlaveId = sanitizeSlaveId(input.btSlaveId, base.btSlaveId);
+  const etSlaveId = sanitizeSlaveId(input.etSlaveId, btSlaveId);
+
   return {
     presetId,
     baudRate,
@@ -369,9 +398,9 @@ export function sanitizeConfig(raw: unknown): ModbusConfig {
     parity,
     stopBits,
     fc,
-    btSlaveId: clampInt(input.btSlaveId, 1, 247, base.btSlaveId),
+    btSlaveId,
     btRegister: clampInt(input.btRegister, 0, 65535, base.btRegister),
-    etSlaveId: clampInt(input.etSlaveId, 1, 247, base.etSlaveId),
+    etSlaveId,
     etRegister: clampInt(input.etRegister, 0, 65535, base.etRegister),
     divider,
     pollIntervalMs: clampInt(

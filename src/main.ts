@@ -70,7 +70,7 @@ import {
 import { createReportModal } from './ui/reportModal.ts';
 import { createSettingsModal } from './ui/settingsModal.ts';
 
-const APP_VERSION = 'v0.5.2';
+const APP_VERSION = 'v0.5.3';
 const THEME_STORAGE_KEY = 'pratter-roast-logger.theme.v1';
 const ACTIVE_REF_STORAGE_KEY = 'roast_studio_active_ref_id';
 const ACTIVE_BBP_STORAGE_KEY = 'roast_studio_active_bbp.v1';

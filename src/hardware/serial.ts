@@ -658,7 +658,11 @@ export class ModbusSerialClient {
     this.setState('POLLING');
     this.log(
       'SYS',
-      `Polling dimulai (${this.config.pollIntervalMs} ms, timeout ${this.config.timeoutMs} ms, ${this.config.enableEt ? 'BT+ET' : 'BT Only'}).`,
+      `Polling dimulai (${this.config.pollIntervalMs} ms, timeout ${this.config.timeoutMs} ms, ${
+        this.config.enableEt
+          ? `BT ID=${this.config.btSlaveId}:@${this.config.btRegister} | ET ID=${this.config.etSlaveId}:@${this.config.etRegister}`
+          : `BT Only ID=${this.config.btSlaveId}:@${this.config.btRegister}`
+      }).`,
     );
 
     const token = this.sessionToken;
@@ -698,7 +702,11 @@ export class ModbusSerialClient {
     if (!needsSerialUpdate) {
       this.log(
         'SYS',
-        `Konfigurasi diperbarui (${nextConfig.enableEt ? 'BT+ET' : 'BT Only'}, BT S${nextConfig.btSlaveId}:@${nextConfig.btRegister}, FC0${nextConfig.fc}).`,
+        `Konfigurasi diperbarui (${
+          nextConfig.enableEt
+            ? `BT ID=${nextConfig.btSlaveId}:@${nextConfig.btRegister} | ET ID=${nextConfig.etSlaveId}:@${nextConfig.etRegister}`
+            : `BT Only ID=${nextConfig.btSlaveId}:@${nextConfig.btRegister}`
+        }, FC0${nextConfig.fc}).`,
       );
       return;
     }
@@ -777,7 +785,7 @@ export class ModbusSerialClient {
     this.emitCounters();
     this.log(
       'TX',
-      `${label} [S${slaveId} FC0${cfg.fc} @${registerAddress} x${quantity}]: ${toHex(request)}`,
+      `${label} [ID=${slaveId} FC0${cfg.fc} @${registerAddress} x${quantity}]: ${toHex(request)}`,
     );
 
     try {
@@ -787,7 +795,7 @@ export class ModbusSerialClient {
       });
     } catch (err) {
       this.cancelPending('Gagal TX');
-      this.log('ERR', `TX gagal (${label}): ${getErrorText(err)}`);
+      this.log('ERR', `TX gagal (${label} [ID=${slaveId}]): ${getErrorText(err)}`);
       return null;
     }
 
@@ -805,10 +813,10 @@ export class ModbusSerialClient {
           err.partialBytes.length > 0
             ? ` | partial (${err.partialBytes.length}B): ${toHex(err.partialBytes)}`
             : '';
-        this.log('ERR', `TIMEOUT ${label} (${cfg.timeoutMs} ms)${partialNote}`);
+        this.log('ERR', `TIMEOUT ${label} [ID=${slaveId}] (${cfg.timeoutMs} ms)${partialNote}`);
         return null;
       }
-      this.log('ERR', `RX error (${label}): ${getErrorText(err)}`);
+      this.log('ERR', `RX error (${label} [ID=${slaveId}]): ${getErrorText(err)}`);
       return null;
     }
 
@@ -824,15 +832,15 @@ export class ModbusSerialClient {
     if (parsed.ok) {
       this.counters.crcOk += 1;
       this.emitCounters();
-      this.log('RX', `${label} OK: ${toHex(rxFrame)}`);
+      this.log('RX', `${label} [ID=${slaveId}] OK: ${toHex(rxFrame)}`);
     } else if (parsed.errorType === 'exception') {
       this.counters.exception += 1;
       this.emitCounters();
-      this.log('ERR', `${label} ${parsed.message}: ${toHex(rxFrame)}`);
+      this.log('ERR', `${label} [ID=${slaveId}] ${parsed.message}: ${toHex(rxFrame)}`);
     } else {
       this.counters.crcErr += 1;
       this.emitCounters();
-      this.log('ERR', `${label} ${parsed.message}: ${toHex(rxFrame)}`);
+      this.log('ERR', `${label} [ID=${slaveId}] ${parsed.message}: ${toHex(rxFrame)}`);
     }
 
     return parsed;
@@ -856,6 +864,7 @@ export class ModbusSerialClient {
       let btRaw: number | null = null;
       let etRaw: number | null = null;
       let gotAnyValid = false;
+      let etTransacted = false;
 
       if (!cfg.enableEt) {
         // Single-sensor BT Only mode: skip ET completely so no timeout wastes cycle time.
@@ -910,20 +919,22 @@ export class ModbusSerialClient {
             gotAnyValid = true;
           }
 
-          if (!this.pollingActive || token !== this.sessionToken) {
+          if (!this.pollingActive || !this.activePortId || token !== this.sessionToken) {
             return;
           }
 
           try {
-            await this.cancellableDelay(cfg.turnaroundDelayMs);
+            await this.cancellableDelay(Math.max(30, cfg.turnaroundDelayMs));
           } catch {
             return;
           }
 
-          if (!this.pollingActive || token !== this.sessionToken) {
+          // Re-check polling/connection state immediately after turnaround wait
+          if (!this.pollingActive || !this.activePortId || token !== this.sessionToken) {
             return;
           }
 
+          etTransacted = true;
           const etRes = await this.transact(
             'ET',
             cfg.etSlaveId,
@@ -935,6 +946,12 @@ export class ModbusSerialClient {
           if (etRes && etRes.ok) {
             etRaw = etRes.registers[0] ?? null;
             gotAnyValid = true;
+          } else if (btRaw !== null && this.pollingActive && token === this.sessionToken) {
+            // Partial-failure isolation: valid BT keeps polling healthy (no disconnect/reconnect).
+            this.log(
+              'SYS',
+              `ET [ID=${cfg.etSlaveId}] gagal/timeout — pembacaan BT [ID=${cfg.btSlaveId}] tetap dilanjutkan (et=null).`,
+            );
           }
         }
       }
@@ -963,19 +980,31 @@ export class ModbusSerialClient {
           return;
         }
       }
+
+      if (this.pollingActive && this.activePortId && token === this.sessionToken) {
+        const elapsed = Date.now() - cycleStartedAt;
+        // Ensure >= 30ms quiet gap before next BT poll when ET just finished/timed out on RS485.
+        const minNextGapMs = etTransacted
+          ? Math.max(30, cfg.turnaroundDelayMs)
+          : 50;
+        const waitMs = Math.max(minNextGapMs, cfg.pollIntervalMs - elapsed);
+        this.pollTimerId = setTimeout(() => {
+          this.pollTimerId = null;
+          void this.runPollCycle(token);
+        }, waitMs);
+      }
     } catch (err) {
       this.log('ERR', `Siklus polling error: ${getErrorText(err)}`);
+      if (this.pollingActive && this.activePortId && token === this.sessionToken) {
+        const elapsed = Date.now() - cycleStartedAt;
+        const waitMs = Math.max(50, cfg.pollIntervalMs - elapsed);
+        this.pollTimerId = setTimeout(() => {
+          this.pollTimerId = null;
+          void this.runPollCycle(token);
+        }, waitMs);
+      }
     } finally {
       this.cycleInFlight = false;
-    }
-
-    if (this.pollingActive && this.activePortId && token === this.sessionToken) {
-      const elapsed = Date.now() - cycleStartedAt;
-      const waitMs = Math.max(50, cfg.pollIntervalMs - elapsed);
-      this.pollTimerId = setTimeout(() => {
-        this.pollTimerId = null;
-        void this.runPollCycle(token);
-      }, waitMs);
     }
   }
 }

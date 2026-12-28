@@ -22,7 +22,9 @@ import {
 } from '../src/core/exportFormatters.ts';
 import {
   DEFAULT_MODULATOR_PRESETS,
+  getPresetConfig,
   sanitizeConfig,
+  sanitizeSlaveId,
 } from '../src/core/profiles.ts';
 
 let passed = 0;
@@ -36,7 +38,7 @@ function makeSampleBatch(overrides = {}) {
   const base = {
     id: 'batch_test_1',
     schemaVersion: 1,
-    appVersion: 'v0.5.2',
+    appVersion: 'v0.5.3',
     createdAtIso: '2026-12-26T08:30:00.000Z',
     updatedAtIso: '2026-12-26T08:45:00.000Z',
     sourceMode: 'LIVE',
@@ -52,7 +54,7 @@ function makeSampleBatch(overrides = {}) {
       cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
     },
     summary: {
-      version: 'v0.5.2',
+      version: 'v0.5.3',
       exportedAtIso: '2026-12-26T08:45:00.000Z',
       targetDtrPct: 18,
       rorWindowSec: 30,
@@ -165,7 +167,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   const b1 = makeSampleBatch();
   const singleParsed = JSON.parse(buildBatchJson(b1));
   assert.equal(singleParsed.schemaVersion, 1);
-  assert.equal(singleParsed.appVersion, 'v0.5.2');
+  assert.equal(singleParsed.appVersion, 'v0.5.3');
   assert.equal(singleParsed.meta.weightLossPct, 14.5);
   assert.equal(singleParsed.points.length, 4);
 
@@ -174,7 +176,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   );
   assert.equal(backupParsed.exportType, 'full_backup');
   assert.equal(backupParsed.schemaVersion, 1);
-  assert.equal(backupParsed.appVersion, 'v0.5.2');
+  assert.equal(backupParsed.appVersion, 'v0.5.3');
   assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
   assert.equal(backupParsed.batchCount, 1);
   assert.equal(backupParsed.batches[0].id, b1.id);
@@ -474,6 +476,82 @@ test('sanitizeConfig preserves full default modulatorPresets & autoDropWindowSec
     airflow: [25, 75],
     drum: [45, 55],
   });
+});
+
+// v0.5.3 strict slaveId validation & backward-compatible etSlaveId fallback
+test('sanitizeSlaveId and sanitizeConfig enforce integer 1..247, reject invalid types, and fall back etSlaveId to btSlaveId', () => {
+  // Direct strict checks
+  assert.equal(sanitizeSlaveId(1, 9), 1);
+  assert.equal(sanitizeSlaveId(247, 9), 247);
+  assert.equal(sanitizeSlaveId('2', 9), 2);
+  assert.equal(sanitizeSlaveId(' 15 ', 9), 15);
+  for (const invalid of [
+    0,
+    -1,
+    248,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    '',
+    '   ',
+    '2a',
+    '1.5',
+    '-2',
+    '0',
+    '248',
+    true,
+    false,
+    null,
+    undefined,
+    {},
+    [],
+  ]) {
+    assert.equal(
+      sanitizeSlaveId(invalid, 7),
+      7,
+      `Expected ${String(invalid)} to fall back to 7`,
+    );
+  }
+
+  // Legacy config missing etSlaveId falls back to sanitized btSlaveId
+  const legacyNoEtSlave = sanitizeConfig({ presetId: 'custom', btSlaveId: 3 });
+  assert.equal(legacyNoEtSlave.btSlaveId, 3);
+  assert.equal(legacyNoEtSlave.etSlaveId, 3);
+
+  // Invalid etSlaveId falls back to sanitized btSlaveId
+  for (const badEt of [0, -5, 248, 1.5, Number.NaN, '', '  ', '2a', true, null]) {
+    const cfg = sanitizeConfig({
+      presetId: 'custom',
+      btSlaveId: 4,
+      etSlaveId: badEt,
+    });
+    assert.equal(cfg.btSlaveId, 4);
+    assert.equal(cfg.etSlaveId, 4);
+  }
+
+  // Invalid btSlaveId falls back to base preset btSlaveId (1) and etSlaveId follows it when invalid
+  const badBt = sanitizeConfig({
+    presetId: 'custom',
+    btSlaveId: 0,
+    etSlaveId: 248,
+  });
+  assert.equal(badBt.btSlaveId, 1);
+  assert.equal(badBt.etSlaveId, 1);
+
+  // Valid separate etSlaveId preserved (both number and numeric string)
+  const dualPid = sanitizeConfig({
+    presetId: 'custom',
+    btSlaveId: 1,
+    etSlaveId: '2',
+    enableEt: true,
+  });
+  assert.equal(dualPid.btSlaveId, 1);
+  assert.equal(dualPid.etSlaveId, 2);
+
+  // Presets remain intact
+  const basicPreset = getPresetConfig('generic-modbus-pid');
+  assert.equal(basicPreset.btSlaveId, 1);
+  assert.equal(basicPreset.etSlaveId, 2);
 });
 
 console.log(`\nAll ${passed} Exporter & BatchMath verification tests passed.`);
