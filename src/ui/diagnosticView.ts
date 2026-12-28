@@ -1,4 +1,4 @@
-import type { SerialDeviceInfo } from '@leeskies/capacitor-usb-serial';
+import type { SerialDeviceInfo } from '../platform/types.ts';
 import {
   MODBUS_PRESETS,
   formatSerialLine,
@@ -135,11 +135,12 @@ export function createDiagnosticView(
   options: {
     version: string;
     isAndroidNative: boolean;
+    platformLabel?: string;
     initialConfig: ModbusConfig;
     handlers: DiagnosticViewHandlers;
   },
 ): DiagnosticViewController {
-  const { version, isAndroidNative, handlers } = options;
+  const { version, isAndroidNative, platformLabel, handlers } = options;
 
   let currentConnectionState: ConnectionState = 'DISCONNECTED';
   let currentActiveDeviceId: string | null = null;
@@ -200,7 +201,8 @@ export function createDiagnosticView(
   platformBadge.className = isAndroidNative
     ? 'font-mono-tech rounded border border-cyan-500/40 bg-cyan-950/60 px-2 py-0.5 text-xs font-semibold text-cyan-300'
     : 'font-mono-tech rounded border border-amber-500/40 bg-amber-950/60 px-2 py-0.5 text-xs font-semibold text-amber-300';
-  platformBadge.textContent = isAndroidNative ? 'Android Native' : 'Web Preview';
+  platformBadge.textContent =
+    platformLabel ?? (isAndroidNative ? 'Android Native' : 'Web Preview');
 
   const keepAwakeBtn = document.createElement('button');
   keepAwakeBtn.type = 'button';
@@ -676,11 +678,15 @@ export function createDiagnosticView(
         createMetaRow('deviceId', device.deviceId),
         createMetaRow(
           'vendorId',
-          `${device.vendorId} (${formatHexId(device.vendorId)}) — ${getVendorLabel(device.vendorId)}`,
+          device.vendorId !== null
+            ? `${device.vendorId} (${formatHexId(device.vendorId)}) — ${getVendorLabel(device.vendorId)}`
+            : '--',
         ),
         createMetaRow(
           'productId',
-          `${device.productId} (${formatHexId(device.productId)})`,
+          device.productId !== null
+            ? `${device.productId} (${formatHexId(device.productId)})`
+            : '--',
         ),
         createMetaRow('driverType', device.driverType),
         createMetaRow('portCount', String(device.portCount)),

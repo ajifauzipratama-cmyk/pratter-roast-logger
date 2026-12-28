@@ -1,10 +1,6 @@
 import './style.css';
-import { Capacitor } from '@capacitor/core';
-import { KeepAwake } from '@capacitor-community/keep-awake';
-import {
-  UsbSerial,
-  type SerialDeviceInfo,
-} from '@leeskies/capacitor-usb-serial';
+import { getPlatform } from './platform/index.ts';
+import type { ExportFileStatus, SerialDeviceInfo } from './platform/types.ts';
 import { AudioAlertManager } from './core/audioAlert.ts';
 import {
   createDefaultBatchMetadata,
@@ -77,8 +73,8 @@ const ACTIVE_BBP_STORAGE_KEY = 'roast_studio_active_bbp.v1';
 const DRAFT_SAVE_INTERVAL_MS = 5000;
 const BBP_MAX_DURATION_MS = 2700 * 1000;
 
-const isAndroidNative =
-  Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+const platform = getPlatform();
+const isAndroidNative = platform.runtime === 'android';
 
 function extractEngineOptions(cfg: ModbusConfig): RoastEngineOptions {
   return {
@@ -328,7 +324,7 @@ function resetBatchTracking(): void {
   finalizingBatch = false;
 }
 
-function showExportToast(status: 'shared' | 'downloaded' | 'cancelled', filename: string): void {
+function showExportToast(status: ExportFileStatus, filename: string): void {
   if (status === 'cancelled') {
     // Quiet cancel when user dismisses Android Share Sheet.
     return;
@@ -336,7 +332,9 @@ function showExportToast(status: 'shared' | 'downloaded' | 'cancelled', filename
   const msg =
     status === 'shared'
       ? `File siap dibagikan: ${filename}`
-      : `File diunduh: ${filename}`;
+      : status === 'saved'
+        ? `File tersimpan: ${filename}`
+        : `File diunduh: ${filename}`;
   loggerView.showToast(msg, 'info');
   if (activeScreen === 'history') {
     historyView.showMessage(msg, 'info');
@@ -503,7 +501,7 @@ async function applyKeepAwake(nextActive: boolean, fromAuto = false): Promise<vo
   diagView.setKeepAwakeState(keepAwakeActive, true);
   try {
     if (nextActive) {
-      await KeepAwake.keepAwake();
+      await platform.keepAwake.keepAwake();
       keepAwakeActive = true;
       keepAwakeAuto = fromAuto;
       diagView.appendSystemLog(
@@ -511,7 +509,7 @@ async function applyKeepAwake(nextActive: boolean, fromAuto = false): Promise<vo
         'SYS',
       );
     } else {
-      await KeepAwake.allowSleep();
+      await platform.keepAwake.allowSleep();
       keepAwakeActive = false;
       keepAwakeAuto = false;
       diagView.appendSystemLog('KeepAwake nonaktif (layar boleh tidur).', 'SYS');
@@ -1322,6 +1320,7 @@ const loggerView = createLoggerView(loggerContainer, {
 const diagView = createDiagnosticView(diagContainer, {
   version: APP_VERSION,
   isAndroidNative,
+  platformLabel: platform.label,
   initialConfig: currentConfig,
   handlers: {
     onBackToLogger() {
@@ -1517,8 +1516,7 @@ async function scanUsbDevices(): Promise<void> {
   diagView.setScanBusy(true);
   diagView.appendSystemLog('Memanggil UsbSerial.listDevices()...', 'SYS');
   try {
-    const result = await UsbSerial.listDevices();
-    detectedDevices = Array.isArray(result?.devices) ? result.devices : [];
+    detectedDevices = await platform.serial.listDevices();
     diagView.appendSystemLog(
       `Scan selesai: ${detectedDevices.length} perangkat ditemukan.`,
       'SYS',
@@ -1527,7 +1525,7 @@ async function scanUsbDevices(): Promise<void> {
   } catch (err) {
     const info = getErrorInfo(err);
     detectedDevices = [];
-    if (info.code === 'UNSUPPORTED_PLATFORM' || !isAndroidNative) {
+    if (info.code === 'UNSUPPORTED_PLATFORM' || !platform.serial.isSupported) {
       diagView.showDeviceMessage(
         'USB Serial OTG hanya aktif di APK Android native (bukan browser web). Kembali ke Logger untuk mencoba simulator MOCK.',
         'info',
@@ -1552,7 +1550,7 @@ async function scanUsbDevices(): Promise<void> {
 }
 
 async function requestUsbPermission(device: SerialDeviceInfo): Promise<void> {
-  if (device.hasPermission) {
+  if (!platform.serial.requiresUsbPermission || device.hasPermission) {
     return;
   }
 
@@ -1561,9 +1559,7 @@ async function requestUsbPermission(device: SerialDeviceInfo): Promise<void> {
     'SYS',
   );
   try {
-    const result = await UsbSerial.requestPermission({
-      deviceId: device.deviceId,
-    });
+    const result = await platform.serial.requestPermission(device.deviceId);
     diagView.appendSystemLog(
       `requestPermission(${device.deviceId}) => ${JSON.stringify(result)}`,
       result.granted ? 'SYS' : 'ERR',
@@ -1644,6 +1640,6 @@ setInterval(() => {
 }, 1000);
 
 diagView.appendSystemLog(
-  `Inisialisasi ${APP_VERSION} selesai | platform=${Capacitor.getPlatform()} | mode=${sourceMode} | ${currentConfig.enableEt ? 'BT+ET' : 'Single-Sensor BT'}`,
+  `Inisialisasi ${APP_VERSION} selesai | platform=${platform.runtime} | mode=${sourceMode} | ${currentConfig.enableEt ? 'BT+ET' : 'Single-Sensor BT'}`,
   'SYS',
 );

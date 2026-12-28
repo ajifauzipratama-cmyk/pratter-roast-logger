@@ -13,6 +13,7 @@ import {
   type TempDivider,
 } from '../core/profiles.ts';
 import type { ReadFunctionCode } from '../core/modbus.ts';
+import { getPlatform } from '../platform/index.ts';
 
 export interface SettingsModalController {
   open: (currentConfig: ModbusConfig) => void;
@@ -534,8 +535,7 @@ export function createSettingsModal(
 
   const licenseText = document.createElement('p');
   licenseText.className = 'leading-relaxed text-zinc-400';
-  licenseText.textContent =
-    'Komponen open-source berlisensi MIT: Chart.js, Capacitor (@capacitor/core, @capacitor/android, @capacitor/filesystem, @capacitor/share), @leeskies/capacitor-usb-serial, dan @capacitor-community/keep-awake.';
+  licenseText.textContent = getPlatform().openSourceCredits;
 
   aboutBox.append(aboutTitle, safetyText, licenseText);
 

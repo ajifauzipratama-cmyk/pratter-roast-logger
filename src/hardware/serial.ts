@@ -1,6 +1,9 @@
-import type { PluginListenerHandle } from '@capacitor/core';
-import { UsbSerial } from '@leeskies/capacitor-usb-serial';
-import { base64ToBytes, bytesToBase64, toHex } from '../core/binary.ts';
+import { toHex } from '../core/binary.ts';
+import { getPlatform } from '../platform/index.ts';
+import type {
+  PlatformListenerHandle,
+  SerialPortAdapter,
+} from '../platform/types.ts';
 import {
   MODBUS_EXCEPTION_FRAME_LENGTH,
   buildReadRequest,
@@ -114,7 +117,8 @@ export class ModbusSerialClient {
   private activeDeviceId: string | null = null;
   private lastDeviceId: string | null = null;
   private activePortId: string | null = null;
-  private listeners: PluginListenerHandle[] = [];
+  private listeners: PlatformListenerHandle[] = [];
+  private readonly serialAdapter?: SerialPortAdapter;
 
   private rxBuffer: number[] = [];
   private pending: PendingRequest | null = null;
@@ -144,9 +148,18 @@ export class ModbusSerialClient {
     exception: 0,
   };
 
-  constructor(initialConfig: ModbusConfig, callbacks: SerialClientCallbacks = {}) {
+  constructor(
+    initialConfig: ModbusConfig,
+    callbacks: SerialClientCallbacks = {},
+    serialAdapter?: SerialPortAdapter,
+  ) {
     this.config = { ...initialConfig };
     this.callbacks = callbacks;
+    this.serialAdapter = serialAdapter;
+  }
+
+  private get serial(): SerialPortAdapter {
+    return this.serialAdapter ?? getPlatform().serial;
   }
 
   getState(): ConnectionState {
@@ -294,8 +307,7 @@ export class ModbusSerialClient {
 
     this.reconnectInFlight = true;
     try {
-      const result = await UsbSerial.listDevices();
-      const devices = Array.isArray(result?.devices) ? result.devices : [];
+      const devices = await this.serial.listDevices();
       const target =
         devices.find((d) => d.deviceId === this.lastDeviceId && d.hasPermission) ??
         devices.find((d) => d.hasPermission) ??
@@ -359,19 +371,7 @@ export class ModbusSerialClient {
     pending.reject(new RequestCancelledError(reason));
   }
 
-  private handleIncomingData(data: string): void {
-    if (!data) {
-      return;
-    }
-
-    let chunk: Uint8Array;
-    try {
-      chunk = base64ToBytes(data);
-    } catch (err) {
-      this.log('ERR', `Gagal decode base64 RX: ${getErrorText(err)}`);
-      return;
-    }
-
+  private handleIncomingData(chunk: Uint8Array): void {
     if (chunk.length === 0) {
       return;
     }
@@ -405,14 +405,14 @@ export class ModbusSerialClient {
   private async attachListeners(portId: string, deviceId: string): Promise<void> {
     await this.removeListeners();
 
-    const dataHandle = await UsbSerial.addListener('data', (event) => {
+    const dataHandle = await this.serial.onData((event) => {
       if (event.portId !== this.activePortId) {
         return;
       }
       this.handleIncomingData(event.data);
     });
 
-    const errorHandle = await UsbSerial.addListener('error', (event) => {
+    const errorHandle = await this.serial.onError((event) => {
       if (event.portId !== this.activePortId) {
         return;
       }
@@ -426,7 +426,7 @@ export class ModbusSerialClient {
       }
     });
 
-    const detachedHandle = await UsbSerial.addListener('detached', (event) => {
+    const detachedHandle = await this.serial.onDetached((event) => {
       if (event.deviceId !== this.activeDeviceId) {
         return;
       }
@@ -456,8 +456,7 @@ export class ModbusSerialClient {
   }
 
   private async applySerialParameters(portId: string, cfg: ModbusConfig): Promise<void> {
-    await UsbSerial.setParameters({
-      portId,
+    await this.serial.setParameters(portId, {
       baudRate: cfg.baudRate,
       dataBits: cfg.dataBits,
       stopBits: cfg.stopBits,
@@ -471,9 +470,9 @@ export class ModbusSerialClient {
     this.consecutiveFailures = 0;
     this.lastDeviceId = deviceId;
 
-    const { portId } = await UsbSerial.open({ deviceId, portNum: 0 });
+    const { portId } = await this.serial.open({ deviceId, portNum: 0 });
     if (token !== this.sessionToken) {
-      await UsbSerial.close({ portId }).catch(() => undefined);
+      await this.serial.close(portId).catch(() => undefined);
       return false;
     }
 
@@ -492,7 +491,7 @@ export class ModbusSerialClient {
       return false;
     }
 
-    await UsbSerial.startReading({ portId });
+    await this.serial.startReading(portId);
     if (token !== this.sessionToken) {
       await this.cleanupHardware();
       return false;
@@ -542,8 +541,7 @@ export class ModbusSerialClient {
 
     let targetId: string | null = null;
     try {
-      const result = await UsbSerial.listDevices();
-      const devices = Array.isArray(result?.devices) ? result.devices : [];
+      const devices = await this.serial.listDevices();
       const preferredId = this.activeDeviceId ?? this.lastDeviceId ?? fallbackDeviceId ?? null;
       const chosen =
         (preferredId ? devices.find((d) => d.deviceId === preferredId) : undefined) ??
@@ -558,9 +556,9 @@ export class ModbusSerialClient {
         throw new Error(msg);
       }
 
-      if (!chosen.hasPermission) {
+      if (this.serial.requiresUsbPermission && !chosen.hasPermission) {
         this.log('SYS', `Meminta izin USB untuk ${chosen.deviceId}...`);
-        const perm = await UsbSerial.requestPermission({ deviceId: chosen.deviceId });
+        const perm = await this.serial.requestPermission(chosen.deviceId);
         if (!perm.granted) {
           const msg = 'Izin USB ditolak oleh pengguna.';
           this.log('ERR', msg);
@@ -597,12 +595,12 @@ export class ModbusSerialClient {
 
     if (portId) {
       try {
-        await UsbSerial.stopReading({ portId });
+        await this.serial.stopReading(portId);
       } catch {
         // Ignore if stream already stopped.
       }
       try {
-        await UsbSerial.close({ portId });
+        await this.serial.close(portId);
       } catch {
         // Ignore if port already closed or detached.
       }
@@ -725,10 +723,10 @@ export class ModbusSerialClient {
     }
 
     try {
-      await UsbSerial.stopReading({ portId });
+      await this.serial.stopReading(portId);
       await this.applySerialParameters(portId, nextConfig);
       this.rxBuffer = [];
-      await UsbSerial.startReading({ portId });
+      await this.serial.startReading(portId);
       this.log('SYS', `Parameter serial aktif: ${formatSerialLine(nextConfig)}`);
       if (wasPolling) {
         this.startPolling();
@@ -789,10 +787,7 @@ export class ModbusSerialClient {
     );
 
     try {
-      await UsbSerial.write({
-        portId: this.activePortId,
-        data: bytesToBase64(request),
-      });
+      await this.serial.write(this.activePortId, request);
     } catch (err) {
       this.cancelPending('Gagal TX');
       this.log('ERR', `TX gagal (${label} [ID=${slaveId}]): ${getErrorText(err)}`);

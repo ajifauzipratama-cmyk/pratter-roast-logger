@@ -1,6 +1,3 @@
-import { Capacitor } from '@capacitor/core';
-import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
-import { Share } from '@capacitor/share';
 import {
   Chart,
   Legend,
@@ -14,7 +11,11 @@ import {
   calculatePhaseDurations,
 } from './batchMath.ts';
 import type { BatchRecord } from './batchTypes.ts';
-import { base64ToBytes } from './binary.ts';
+import { getPlatform } from '../platform/index.ts';
+import type {
+  ExportFileRequest,
+  ExportFileResult,
+} from '../platform/types.ts';
 import { createChartScopePlugin } from '../ui/chartScopePlugin.ts';
 
 export {
@@ -33,10 +34,7 @@ Chart.register(LineController, LineElement, PointElement, LinearScale, Legend);
 
 export type PngReportTheme = 'light' | 'dark';
 
-export interface ExportResult {
-  status: 'shared' | 'downloaded' | 'cancelled';
-  filename: string;
-}
+export type ExportResult = ExportFileResult;
 
 interface ExportPalette {
   pageBg: string;
@@ -659,76 +657,12 @@ export function renderBatchChartPngBase64(
   return dataUrl.replace(/^data:image\/png;base64,/, '');
 }
 
-function isShareCancelledError(err: unknown): boolean {
-  const msg =
-    err instanceof Error
-      ? err.message
-      : typeof err === 'object' && err && 'message' in err
-        ? String((err as { message: unknown }).message)
-        : String(err);
-  const lower = msg.toLowerCase();
-  return (
-    lower.includes('cancel') ||
-    lower.includes('dismiss') ||
-    lower.includes('abort') ||
-    lower.includes('closed')
-  );
-}
-
 /**
- * Exports a file via Capacitor Cache + Share Sheet on Android Native,
- * or triggers a Blob download in Web Preview.
- * Quietly returns status: 'cancelled' when the user dismisses the Android Share Sheet.
+ * Exports a file via the active platform adapter (Capacitor Share Sheet on Android,
+ * Blob download on Web Preview, native save dialog on Desktop Tauri in Tahap 2).
  */
-export async function exportFile(params: {
-  filename: string;
-  content: string;
-  mimeType: string;
-  isBase64?: boolean;
-  title?: string;
-}): Promise<ExportResult> {
-  const { filename, content, mimeType, isBase64 = false, title } = params;
-
-  if (Capacitor.isNativePlatform()) {
-    await Filesystem.writeFile({
-      path: filename,
-      data: content,
-      directory: Directory.Cache,
-      ...(isBase64 ? {} : { encoding: Encoding.UTF8 }),
-    });
-
-    const { uri } = await Filesystem.getUri({
-      directory: Directory.Cache,
-      path: filename,
-    });
-
-    try {
-      await Share.share({
-        title: title ?? filename,
-        dialogTitle: title ?? filename,
-        files: [uri],
-      });
-      return { status: 'shared', filename };
-    } catch (err) {
-      if (isShareCancelledError(err)) {
-        return { status: 'cancelled', filename };
-      }
-      throw err;
-    }
-  }
-
-  // Web Preview fallback: Blob download
-  const blobPart: BlobPart = isBase64
-    ? new Uint8Array(base64ToBytes(content))
-    : content;
-  const blob = new Blob([blobPart], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return { status: 'downloaded', filename };
+export async function exportFile(
+  params: ExportFileRequest,
+): Promise<ExportResult> {
+  return getPlatform().files.exportFile(params);
 }

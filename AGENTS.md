@@ -23,3 +23,7 @@ Aturan permanen proyek ini wajib dipatuhi pada seluruh tahap pengembangan.
 
 ## 5. Kerahasiaan & Konfigurasi
 - **Jangan pernah** menyimpan URL endpoint privat (mis. Google Apps Script/Sheets URL), API key, token, keystore, atau kredensial rahasia di dalam repositori.
+
+## 6. Isolasi Adapter Platform
+- Seluruh akses ke plugin native (serial, filesystem/share, keep-awake, deteksi runtime) **wajib melalui `src/platform/`**.
+- File di luar `src/platform/` dilarang mengimpor langsung paket `@capacitor/*`, `@capacitor-community/*`, maupun `@leeskies/*` agar kode tetap siap lintas platform (Android Capacitor + Desktop Tauri v2).
