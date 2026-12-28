@@ -127,16 +127,20 @@ export function createChartScopePlugin(
 ): Plugin<'line'> {
   return {
     id: 'roastStudioChartScope',
-    beforeDatasetsDraw(chart) {
-      const { ctx, chartArea, scales, width, height } = chart;
-      const palette = getScopePalette(state.theme);
-
-      if (state.fillBackground) {
-        ctx.save();
-        ctx.fillStyle = palette.pageBg;
-        ctx.fillRect(0, 0, width, height);
-        ctx.restore();
+    beforeDraw(chart) {
+      if (!state.fillBackground) {
+        return;
       }
+      const { ctx, width, height } = chart;
+      const palette = getScopePalette(state.theme);
+      ctx.save();
+      ctx.fillStyle = palette.pageBg;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    },
+    beforeDatasetsDraw(chart) {
+      const { ctx, chartArea, scales } = chart;
+      const palette = getScopePalette(state.theme);
 
       const xScale = scales.x;
       if (!xScale || !chartArea) {
@@ -524,6 +528,23 @@ export function createChartScopePlugin(
           Math.max(safeTempTopY, dotY + dy),
         );
 
+        const drawHaloText = (
+          text: string,
+          x: number,
+          y: number,
+          fillStyle: string,
+        ): void => {
+          ctx.save();
+          ctx.strokeStyle = palette.pageBg;
+          ctx.lineWidth = isExport ? 4.5 : 3.2;
+          ctx.lineJoin = 'round';
+          ctx.miterLimit = 2;
+          ctx.strokeText(text, x, y);
+          ctx.restore();
+          ctx.fillStyle = fillStyle;
+          ctx.fillText(text, x, y);
+        };
+
         // Short diagonal leader line upward to temperature readout
         ctx.strokeStyle = palette.leaderLine;
         ctx.lineWidth = isExport ? 1.3 : 1;
@@ -532,29 +553,34 @@ export function createChartScopePlugin(
         ctx.lineTo(tx, ty + (isExport ? 7 : 6));
         ctx.stroke();
 
-        ctx.fillStyle = palette.eventTempText;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(tempText, tx, ty);
+        drawHaloText(tempText, tx, ty, palette.eventTempText);
 
         // Event name + cumulative timestamp below dot
+        // Offset CHARGE* right (away from steep drop) and DROP* left (away from vertical drop line / cooling tail)
         const bottomLabel =
           ev.type === 'CHARGE'
             ? `CHARGE${autoMark}`
             : `${eventDisplayLabel[ev.type]}${autoMark} ${formatShortMmSs(ev.timeSec)}`;
         ctx.font = `700 ${subFontSize}px ${fontFamily}`;
         const bw = ctx.measureText(bottomLabel).width;
+        const baseBx =
+          ev.type === 'CHARGE'
+            ? dotX + (isExport ? 30 : 24)
+            : ev.type === 'DROP'
+              ? dotX - (isExport ? 34 : 26)
+              : dotX;
         const bx = Math.min(
           chartArea.right - bw / 2 - 5,
-          Math.max(chartArea.left + bw / 2 + 5, dotX),
+          Math.max(chartArea.left + bw / 2 + 5, baseBx),
         );
         const by = Math.min(
           chartArea.bottom - (isExport ? 11 : 9),
           dotY + (isExport ? 19 : 15),
         );
 
-        ctx.fillStyle = palette.eventText;
-        ctx.fillText(bottomLabel, bx, by);
+        drawHaloText(bottomLabel, bx, by, palette.eventText);
       }
 
       // 3. Optional static projection endpoint label (~04:05 / ~08:07) for live mode

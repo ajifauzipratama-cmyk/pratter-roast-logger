@@ -18,7 +18,12 @@ import {
   escapeCsvCell,
   formatMmSs,
   parseBackupJson,
+  truncatePointsAtDrop,
 } from '../src/core/exportFormatters.ts';
+import {
+  DEFAULT_MODULATOR_PRESETS,
+  sanitizeConfig,
+} from '../src/core/profiles.ts';
 
 let passed = 0;
 function test(name, fn) {
@@ -31,7 +36,7 @@ function makeSampleBatch(overrides = {}) {
   const base = {
     id: 'batch_test_1',
     schemaVersion: 1,
-    appVersion: 'v0.5.1',
+    appVersion: 'v0.5.2',
     createdAtIso: '2026-12-26T08:30:00.000Z',
     updatedAtIso: '2026-12-26T08:45:00.000Z',
     sourceMode: 'LIVE',
@@ -47,7 +52,7 @@ function makeSampleBatch(overrides = {}) {
       cuppingNotes: 'Floral, citrus\nClean finish "sweet"',
     },
     summary: {
-      version: 'v0.5.1',
+      version: 'v0.5.2',
       exportedAtIso: '2026-12-26T08:45:00.000Z',
       targetDtrPct: 18,
       rorWindowSec: 30,
@@ -160,7 +165,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   const b1 = makeSampleBatch();
   const singleParsed = JSON.parse(buildBatchJson(b1));
   assert.equal(singleParsed.schemaVersion, 1);
-  assert.equal(singleParsed.appVersion, 'v0.5.1');
+  assert.equal(singleParsed.appVersion, 'v0.5.2');
   assert.equal(singleParsed.meta.weightLossPct, 14.5);
   assert.equal(singleParsed.points.length, 4);
 
@@ -169,7 +174,7 @@ test('buildBatchJson and buildAllBatchesJson produce valid schemaVersion=1 JSON'
   );
   assert.equal(backupParsed.exportType, 'full_backup');
   assert.equal(backupParsed.schemaVersion, 1);
-  assert.equal(backupParsed.appVersion, 'v0.5.1');
+  assert.equal(backupParsed.appVersion, 'v0.5.2');
   assert.equal(backupParsed.exportedAtIso, '2026-12-26T09:00:00.000Z');
   assert.equal(backupParsed.batchCount, 1);
   assert.equal(backupParsed.batches[0].id, b1.id);
@@ -421,6 +426,54 @@ test('parseBackupJson accepts full_backup wrapper, legacy v0.4.x, root arrays, d
   // Broken JSON / unknown structure must throw
   assert.throws(() => parseBackupJson('{not valid json'));
   assert.throws(() => parseBackupJson(JSON.stringify({ hello: 'world' })));
+});
+
+// v0.5.2 PNG plot truncation at DROP & config migration guards
+test('truncatePointsAtDrop keeps points <= DROP.timeSec, strips cooling tail, and leaves original array intact', () => {
+  const pts = [
+    { timeSec: 0, bt: 205, et: null, ror: null },
+    { timeSec: 590, bt: 209, et: null, ror: 5.2 },
+    { timeSec: 600, bt: 210, et: null, ror: 4.8 },
+    { timeSec: 605, bt: 185, et: null, ror: null },
+    { timeSec: 615, bt: 150, et: null, ror: null },
+  ];
+  const withDrop = [
+    { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 205, et: null },
+    { type: 'DROP', label: 'DROP', timeSec: 600, bt: 210, et: null },
+  ];
+  const truncated = truncatePointsAtDrop(pts, withDrop);
+  assert.equal(truncated.length, 3);
+  assert.equal(truncated[2].timeSec, 600);
+  assert.equal(pts.length, 5, 'Original points array must NOT be mutated');
+
+  // Without DROP event, returns full shallow copy
+  const noDrop = truncatePointsAtDrop(pts, [
+    { type: 'CHARGE', label: 'CHARGE', timeSec: 0, bt: 205, et: null },
+  ]);
+  assert.equal(noDrop.length, 5);
+  assert.notEqual(noDrop, pts);
+});
+
+test('sanitizeConfig preserves full default modulatorPresets & autoDropWindowSec=5 for legacy configs while honoring custom saved values', () => {
+  const legacy = sanitizeConfig({ presetId: 'generic-modbus-pid' });
+  assert.deepEqual(legacy.modulatorPresets, DEFAULT_MODULATOR_PRESETS);
+  assert.equal(legacy.autoDropWindowSec, 5);
+
+  const emptyPresets = sanitizeConfig({
+    modulatorPresets: { gas: [], airflow: ['invalid'], drum: null },
+  });
+  assert.deepEqual(emptyPresets.modulatorPresets, DEFAULT_MODULATOR_PRESETS);
+
+  const customSaved = sanitizeConfig({
+    autoDropWindowSec: 3,
+    modulatorPresets: { gas: [10, 50, 90], airflow: [25, 75], drum: [45, 55] },
+  });
+  assert.equal(customSaved.autoDropWindowSec, 3);
+  assert.deepEqual(customSaved.modulatorPresets, {
+    gas: [10, 50, 90],
+    airflow: [25, 75],
+    drum: [45, 55],
+  });
 });
 
 console.log(`\nAll ${passed} Exporter & BatchMath verification tests passed.`);

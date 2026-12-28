@@ -5,6 +5,7 @@ import type {
   RoastEvent,
   RoastEventSource,
   RoastEventType,
+  RoastPoint,
 } from './roastEngine.ts';
 
 export function formatMmSs(totalSec: number): string {
@@ -151,7 +152,7 @@ export function buildAllBatchesJson(
     {
       exportType: 'full_backup',
       schemaVersion: 1,
-      appVersion: 'v0.5.1',
+      appVersion: 'v0.5.2',
       exportedAtIso,
       batchCount: batches.length,
       batches,
@@ -159,6 +160,22 @@ export function buildAllBatchesJson(
     null,
     2,
   );
+}
+
+/**
+ * Returns a copy of `points` truncated inclusively at `DROP.timeSec` (`<= dropTimeSec`)
+ * so curves connect cleanly right up to the DROP marker while stripping the cooling tail.
+ * Does NOT mutate the input array or stored batch data.
+ */
+export function truncatePointsAtDrop(
+  points: readonly RoastPoint[],
+  events: readonly RoastEvent[],
+): RoastPoint[] {
+  const dropEv = events.find((e) => e.type === 'DROP');
+  if (!dropEv || !Number.isFinite(dropEv.timeSec)) {
+    return [...points];
+  }
+  return points.filter((p) => p.timeSec <= dropEv.timeSec);
 }
 
 export interface ParsedBackupResult {

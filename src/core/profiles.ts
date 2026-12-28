@@ -51,7 +51,7 @@ export interface ModbusConfig {
   autoDropWindowSec: number;
   autoDropPeakLookbackSec: number;
   autoEndDelaySec: number;
-  // v0.5.1 Quick-Tap Modulators presets (0-100)
+  // Quick-Tap Modulators presets (0-100)
   modulatorPresets: ModulatorPresets;
 }
 
@@ -135,7 +135,7 @@ const DEFAULT_AUTO_EVENTS = {
   autoDropRequireFc: true,
   autoDropMinSec: 180,
   autoDropDropC: 5.0,
-  autoDropWindowSec: 3,
+  autoDropWindowSec: 5,
   autoDropPeakLookbackSec: 20,
   autoEndDelaySec: 15,
 };

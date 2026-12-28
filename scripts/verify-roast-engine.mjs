@@ -204,7 +204,7 @@ test('getRoastSummary() returns valid JSON-serializable Stage 4 summary with 15s
   const summary = engine.getRoastSummary();
   const parsed = JSON.parse(JSON.stringify(summary));
 
-  assert.equal(parsed.version, 'v0.5.1');
+  assert.equal(parsed.version, 'v0.5.2');
   assert.equal(parsed.targetDtrPct, 18);
   assert.equal(parsed.enableEt, false);
   assert.equal(parsed.durationSec, 90);
@@ -1090,6 +1090,140 @@ test('logModulator enforces ROASTING guard, ignores consecutive duplicates per c
     airflow: null,
     drum: null,
   });
+});
+
+// 25. v0.5.2 Gradual-drop Auto-Drop fallback triggers post-FC when slow slope drops >= max(12, dropC*1.8) within lookback
+test('Auto-Drop gradual fallback triggers on slow post-FC drop, backdates to true peak, clears CRASH, and sets ror=null', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: true,
+    autoDropRequireFc: true,
+    autoDropMinSec: 180,
+    autoDropDropC: 6.0,
+    autoDropWindowSec: 3,
+    autoDropPeakLookbackSec: 20,
+    autoEndDelaySec: 15,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  // Confirm TP
+  for (let s = 1; s <= 15; s += 1) {
+    const bt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  // FC at 480s
+  for (let s = 440; s <= 480; s += 1) {
+    engine.pushReading({ bt: 189 + (s - 440) * 0.15, et: null, timestampMs: t0 + s * 1000 });
+  }
+  engine.markFcStart();
+
+  // Steady climb to true peak 210.0°C at 580s
+  for (let s = 540; s <= 580; s += 1) {
+    const bt = 204.0 + ((s - 540) / 40) * 6.0;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+
+  // Slow gradual drop of ~1.7 °C/s: 3s drop is only ~5.1°C (< 6°C short-window threshold!),
+  // so ONLY the gradual fallback (>= max(12, 6*1.8) = 12°C within 20s lookback) can catch it.
+  let triggeredSnap = null;
+  for (let i = 1; i <= 10; i += 1) {
+    const bt = 210.0 - i * 1.7;
+    const snap = engine.pushReading({ bt, et: null, timestampMs: t0 + (580 + i) * 1000 });
+    if (snap.autoDroppedThisSample) {
+      triggeredSnap = snap;
+      break;
+    }
+  }
+
+  assert.ok(triggeredSnap, 'Expected gradual-drop Auto-Drop fallback to trigger');
+  const dropEv = triggeredSnap.events.find((e) => e.type === 'DROP');
+  assert.ok(dropEv);
+  assert.equal(dropEv.source, 'auto');
+  assert.equal(dropEv.timeSec, 580);
+  assert.equal(dropEv.bt, 210.0);
+  assert.equal(triggeredSnap.anomaly, null, 'CRASH warning must be cleared on Auto-Drop');
+  assert.equal(triggeredSnap.ror, null, 'Snapshot RoR must be null immediately after Auto-Drop');
+});
+
+// 26. v0.5.2 Gradual-drop Auto-Drop fallback MUST NOT cross gapBefore: true
+test('Auto-Drop gradual fallback does NOT trigger falsely across gapBefore USB reconnect gap', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: true,
+    autoDropRequireFc: true,
+    autoDropMinSec: 180,
+    autoDropDropC: 6.0,
+    autoDropWindowSec: 3,
+    autoDropPeakLookbackSec: 20,
+    autoEndDelaySec: 15,
+  });
+  const t0 = 1_700_000_000_000;
+
+  engine.pushReading({ bt: 205, et: null, timestampMs: t0 });
+  engine.markCharge();
+  for (let s = 1; s <= 15; s += 1) {
+    const bt = s <= 6 ? 190 - s * 14 : 106 + (s - 6) * 0.9;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  for (let s = 440; s <= 480; s += 1) {
+    engine.pushReading({ bt: 189 + (s - 440) * 0.15, et: null, timestampMs: t0 + s * 1000 });
+  }
+  engine.markFcStart();
+  engine.pushReading({ bt: 208.0, et: null, timestampMs: t0 + 510_000 });
+
+  // 15s disconnect gap followed by a huge -14°C jump across gap (must NOT trigger fallback!)
+  const rec1 = engine.pushReading({ bt: 194.0, et: null, timestampMs: t0 + 525_000 });
+  assert.equal(rec1.state, 'ROASTING');
+  assert.equal(rec1.points[rec1.points.length - 1].gapBefore, true);
+  // Even after waiting past autoDropWindowSec (5s later, still within 20s lookback of pre-gap 208°C),
+  // effectiveMinSampleTime blocks comparing against pre-gap peak 208°C!
+  for (let s = 526; s <= 530; s += 1) {
+    const after = engine.pushReading({ bt: 194.0, et: null, timestampMs: t0 + s * 1000 });
+    assert.equal(after.state, 'ROASTING', `Must not falsely Auto-Drop across gapBefore at s=${s}`);
+    assert.equal(after.events.some((e) => e.type === 'DROP'), false);
+  }
+});
+
+// 27. v0.5.2 Snapshot RoR resets to null on markDrop and stays null during COOLING/FINISHED/NEW ROAST
+test('snapshot.ror is null on manual markDrop and throughout COOLING/FINISHED without freezing at stale RoR', () => {
+  const engine = new RoastEngine({
+    autoChargeEnabled: false,
+    autoDropEnabled: false,
+    autoEndDelaySec: 15,
+  });
+  const t0 = 1_700_000_000_000;
+
+  let bt = 150;
+  engine.pushReading({ bt, et: null, timestampMs: t0 });
+  engine.markCharge();
+  for (let s = 1; s <= 60; s += 1) {
+    bt += 10 / 60;
+    engine.pushReading({ bt, et: null, timestampMs: t0 + s * 1000 });
+  }
+  const beforeDrop = engine.getSnapshot();
+  assert.ok(beforeDrop.ror !== null && beforeDrop.ror > 0, 'Expected live positive RoR before DROP');
+
+  assert.equal(engine.markDrop(t0 + 60_000), true);
+  const rightAfterDrop = engine.getSnapshot();
+  assert.equal(rightAfterDrop.state, 'COOLING');
+  assert.equal(rightAfterDrop.ror, null, 'snapshot.ror must reset to null immediately on DROP');
+  assert.equal(rightAfterDrop.anomaly, null, 'anomaly must clear on DROP');
+
+  // Cooling reading (ror: null) keeps snapshot.ror === null
+  const coolingSnap = engine.pushReading({ bt: 140, et: null, timestampMs: t0 + 65_000 });
+  assert.equal(coolingSnap.state, 'COOLING');
+  assert.equal(coolingSnap.ror, null);
+
+  // Finished reading keeps snapshot.ror === null
+  const finSnap = engine.pushReading({ bt: 120, et: null, timestampMs: t0 + 80_000 });
+  assert.equal(finSnap.state, 'FINISHED');
+  assert.equal(finSnap.ror, null);
+
+  // NEW ROAST back to IDLE stays clean (null)
+  engine.resetForNewRoast();
+  assert.equal(engine.getSnapshot().ror, null);
 });
 
 console.log(`\nAll ${passed} RoastEngine verification tests passed.`);

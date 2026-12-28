@@ -25,7 +25,9 @@ export {
   escapeCsvCell,
   formatMmSs,
   sanitizeFilenamePart,
+  truncatePointsAtDrop,
 } from './exportFormatters.ts';
+import { truncatePointsAtDrop } from './exportFormatters.ts';
 
 Chart.register(LineController, LineElement, PointElement, LinearScale, Legend);
 
@@ -126,12 +128,41 @@ function fmtDelta(sec: number | null): string {
   return sec !== null ? formatShortMmSs(sec) : '--';
 }
 
+const PNG_WATERMARK = 'Roast Studio v0.5.2';
+const ET_DATASET_LABEL = 'ET (°C)';
+
 function truncateText(text: string, maxLen: number): string {
   const singleLine = text.replace(/\s+/g, ' ').trim();
   if (singleLine.length <= maxLen) {
     return singleLine;
   }
   return `${singleLine.slice(0, maxLen - 1)}…`;
+}
+
+function fitTextToWidth(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidthPx: number,
+): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (maxWidthPx <= 0 || !singleLine) {
+    return '';
+  }
+  if (ctx.measureText(singleLine).width <= maxWidthPx) {
+    return singleLine;
+  }
+  let lo = 0;
+  let hi = singleLine.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${singleLine.slice(0, mid).trimEnd()}…`;
+    if (ctx.measureText(candidate).width <= maxWidthPx) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${singleLine.slice(0, lo).trimEnd()}…` : '…';
 }
 
 /**
@@ -224,13 +255,14 @@ export function renderBatchChartPngBase64(
   chartCanvas.width = CHART_W;
   chartCanvas.height = CHART_H;
 
+  const plottedPoints = truncatePointsAtDrop(batch.points, batch.summary.events);
   const btData: Array<{ x: number; y: number | null }> = [];
   const rorData: Array<{ x: number; y: number | null }> = [];
   const etData: Array<{ x: number; y: number | null }> = [];
   let hasEtPoints = false;
 
-  let prevPt: (typeof batch.points)[number] | null = null;
-  for (const pt of batch.points) {
+  let prevPt: (typeof plottedPoints)[number] | null = null;
+  for (const pt of plottedPoints) {
     const isGap =
       Boolean(pt.gapBefore) || (prevPt !== null && pt.timeSec - prevPt.timeSec > 3.5);
     if (isGap && prevPt !== null) {
@@ -253,7 +285,7 @@ export function renderBatchChartPngBase64(
   const hasEtData = batch.summary.enableEt && hasEtPoints;
 
   let maxTemp = 230;
-  for (const pt of batch.points) {
+  for (const pt of plottedPoints) {
     if (pt.bt > maxTemp) maxTemp = pt.bt;
     if (hasEtData && pt.et !== null && pt.et > maxTemp) maxTemp = pt.et;
   }
@@ -261,8 +293,8 @@ export function renderBatchChartPngBase64(
   const maxMin = Math.max(
     10,
     Math.ceil(
-      (batch.points.length > 0
-        ? batch.points[batch.points.length - 1].timeSec
+      (plottedPoints.length > 0
+        ? plottedPoints[plottedPoints.length - 1].timeSec
         : batch.summary.durationSec) /
         60 +
         0.5,
@@ -382,7 +414,7 @@ export function renderBatchChartPngBase64(
           parsing: false,
         },
         {
-          label: 'ET (°C)',
+          label: ET_DATASET_LABEL,
           data: hasEtData ? etData : [],
           yAxisID: 'y',
           borderColor: palette.etLine,
@@ -424,7 +456,16 @@ export function renderBatchChartPngBase64(
               size: 13,
               weight: 'bold',
             },
-            filter: (item) => !(item.datasetIndex === 2 && !hasEtData),
+            filter: (item, data) => {
+              const ds =
+                item.datasetIndex !== undefined
+                  ? data.datasets[item.datasetIndex]
+                  : undefined;
+              if (ds?.label === ET_DATASET_LABEL && !hasEtData) {
+                return false;
+              }
+              return true;
+            },
           },
         },
       },
@@ -496,7 +537,7 @@ export function renderBatchChartPngBase64(
               yMod: {
                 type: 'linear' as const,
                 display: false,
-                min: 0,
+                min: -20,
                 max: 400,
               },
             }
@@ -567,15 +608,14 @@ export function renderBatchChartPngBase64(
 
   const line2Raw = [
     weightPart,
-    batch.meta.originProcess ? `ORIGIN ${truncateText(batch.meta.originProcess, 22)}` : '',
+    batch.meta.originProcess ? `ORIGIN ${truncateText(batch.meta.originProcess, 24)}` : '',
     batch.meta.rating !== null ? `RATING ${batch.meta.rating}/5` : '',
-    batch.meta.machineProfile ? `MESIN ${truncateText(batch.meta.machineProfile, 22)}` : '',
-    refLabel ? `REF ${truncateText(refLabel, 24)}` : '',
+    batch.meta.machineProfile ? `MESIN ${truncateText(batch.meta.machineProfile, 48)}` : '',
+    refLabel ? `REF ${truncateText(refLabel, 28)}` : '',
     bbpPart,
   ]
     .filter(Boolean)
     .join('   |   ');
-  const line2 = truncateText(line2Raw, 155);
 
   const notesJoined = [
     batch.summary.notes.length > 0
@@ -592,13 +632,24 @@ export function renderBatchChartPngBase64(
 
   outCtx.fillStyle = palette.footerAccent;
   outCtx.font = '600 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-  outCtx.fillText(line2, 40, footerTop + 66);
+  outCtx.fillText(fitTextToWidth(outCtx, line2Raw, OUT_W - 80), 40, footerTop + 66);
+
+  // Right-aligned thin watermark on footer row 3
+  outCtx.save();
+  outCtx.font = '600 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const wmWidth = outCtx.measureText(PNG_WATERMARK).width;
+  outCtx.fillStyle = palette.mutedText;
+  outCtx.globalAlpha = theme === 'dark' ? 0.65 : 0.75;
+  outCtx.textAlign = 'right';
+  outCtx.fillText(PNG_WATERMARK, OUT_W - 40, footerTop + 98);
+  outCtx.restore();
 
   if (notesJoined) {
     outCtx.fillStyle = palette.mutedText;
     outCtx.font = '500 14px system-ui, -apple-system, sans-serif';
+    const maxNotesWidth = OUT_W - 80 - wmWidth - 28;
     outCtx.fillText(
-      `Catatan: ${truncateText(notesJoined, 155)}`,
+      fitTextToWidth(outCtx, `Catatan: ${notesJoined}`, maxNotesWidth),
       40,
       footerTop + 98,
     );

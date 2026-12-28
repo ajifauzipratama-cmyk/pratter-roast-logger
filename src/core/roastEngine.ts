@@ -360,7 +360,7 @@ export class RoastEngine {
       autoDropRequireFc: options.autoDropRequireFc ?? true,
       autoDropMinSec: clamp(options.autoDropMinSec ?? 180, 60, 900),
       autoDropDropC: clamp(options.autoDropDropC ?? 5.0, 2, 20),
-      autoDropWindowSec: clamp(options.autoDropWindowSec ?? 3, 1, 10),
+      autoDropWindowSec: clamp(options.autoDropWindowSec ?? 5, 1, 10),
       autoDropPeakLookbackSec: clamp(options.autoDropPeakLookbackSec ?? 20, 5, 45),
       autoEndDelaySec: clamp(options.autoEndDelaySec ?? 15, 0, 300),
     };
@@ -753,6 +753,7 @@ export class RoastEngine {
       this.chargeTimestampMs !== null &&
       this.dropTimestampMs !== null
     ) {
+      this.lastRor = null;
       // Keep drawing cooling tail, while keeping `elapsedSec` LOCKED at DROP time.
       const tailTimeSec = Math.max(0, (timestampMs - this.chargeTimestampMs) / 1000);
       this.points.push({
@@ -775,6 +776,7 @@ export class RoastEngine {
         );
       }
     } else if (this.state === 'FINISHED') {
+      this.lastRor = null;
       this.updateBbpFromReading(timestampMs, bt);
     }
 
@@ -904,55 +906,82 @@ export class RoastEngine {
     }
 
     // Never compare pre-gap BT against post-gap BT (prevents false Auto-Drop on USB reconnect).
-    const minSampleTime = this.postGapStartTimeSec ?? 0;
+    let effectiveMinSampleTime = this.postGapStartTimeSec ?? 0;
+    for (let i = this.points.length - 1; i >= 0; i -= 1) {
+      const pt = this.points[i];
+      if (pt.gapBefore) {
+        if (pt.timeSec > effectiveMinSampleTime) {
+          effectiveMinSampleTime = pt.timeSec;
+        }
+        break;
+      }
+    }
     if (
-      this.postGapStartTimeSec !== null &&
-      currentTimeSec - this.postGapStartTimeSec < this.options.autoDropWindowSec
+      effectiveMinSampleTime > 0 &&
+      currentTimeSec - effectiveMinSampleTime < this.options.autoDropWindowSec
     ) {
       return null;
     }
 
-    // Step A: Trigger check using short autoDropWindowSec
+    const fcEv = this.getEvent('FC_START');
+    const tpEv = this.getEvent('TP');
+
+    // Step A: Primary short-window trigger (+0.5s jitter tolerance for ms rounding)
+    const shortWindowLimitSec = this.options.autoDropWindowSec + 0.5;
     let windowPeak: RoastPoint | null = null;
     for (let i = 0; i < this.points.length; i += 1) {
       const pt = this.points[i];
-      if (pt.timeSec < minSampleTime || pt.timeSec >= currentTimeSec) {
+      if (pt.timeSec < effectiveMinSampleTime || pt.timeSec >= currentTimeSec) {
         continue;
       }
-      if (currentTimeSec - pt.timeSec <= this.options.autoDropWindowSec) {
+      if (currentTimeSec - pt.timeSec <= shortWindowLimitSec) {
         if (!windowPeak || pt.bt > windowPeak.bt) {
           windowPeak = pt;
         }
       }
     }
+    const shortWindowTriggered =
+      windowPeak !== null &&
+      windowPeak.bt - currentBt >= this.options.autoDropDropC;
 
-    if (!windowPeak || windowPeak.bt - currentBt < this.options.autoDropDropC) {
-      return null;
-    }
-
-    // Step B: Look back up to autoDropPeakLookbackSec to locate true highest BT peak
-    // (never before FC_START if recorded, TP, or postGapStartTimeSec).
-    const fcEv = this.getEvent('FC_START');
-    const tpEv = this.getEvent('TP');
+    // Step B: Lookback peak & gradual-drop fallback (never before FC_START, TP, or any gapBefore)
     const lowerBound = Math.max(
       0,
-      minSampleTime,
+      effectiveMinSampleTime,
       currentTimeSec - this.options.autoDropPeakLookbackSec,
       fcEv ? fcEv.timeSec : 0,
       tpEv ? tpEv.timeSec : 0,
     );
 
-    let peakPoint: RoastPoint | null = null;
+    let lookbackPeak: RoastPoint | null = null;
     for (let i = 0; i < this.points.length; i += 1) {
       const pt = this.points[i];
       if (pt.timeSec < lowerBound || pt.timeSec >= currentTimeSec) {
         continue;
       }
-      if (!peakPoint || pt.bt >= peakPoint.bt) {
-        peakPoint = pt;
+      if (!lookbackPeak || pt.bt >= lookbackPeak.bt) {
+        lookbackPeak = pt;
       }
     }
-    const chosenPeak = peakPoint ?? windowPeak;
+
+    const gradualFallbackThreshold = Math.max(
+      12,
+      this.options.autoDropDropC * 1.8,
+    );
+    const hasPostTp = this.tpConfirmed || Boolean(tpEv);
+    const gradualTriggered =
+      hasPostTp &&
+      lookbackPeak !== null &&
+      lookbackPeak.bt - currentBt >= gradualFallbackThreshold;
+
+    if (!shortWindowTriggered && !gradualTriggered) {
+      return null;
+    }
+
+    const chosenPeak = lookbackPeak ?? windowPeak;
+    if (!chosenPeak) {
+      return null;
+    }
 
     // Step C: Backdate DROP, elapsedSec, phases/DTR%, and cooling delay to chosenPeak
     const dropTimeSec = round1(chosenPeak.timeSec);
@@ -970,8 +999,9 @@ export class RoastEngine {
       auto: true,
     });
 
-    // Step D: Clear false post-peak CRASH/FLICK trackers triggered during the dump slope
+    // Step D: Clear false post-peak CRASH/FLICK trackers & stale RoR triggered during dump slope
     this.resetPostFcTrackers();
+    this.lastRor = null;
     this.startBbp(dropTimestampMs, chosenPeak.bt);
 
     const coolingElapsedSec = (currentTimestampMs - dropTimestampMs) / 1000;
@@ -1217,6 +1247,8 @@ export class RoastEngine {
       source: 'manual',
       auto: false,
     });
+    this.resetPostFcTrackers();
+    this.lastRor = null;
     this.startBbp(this.dropTimestampMs, this.lastBt);
     this.state = this.options.autoEndDelaySec > 0 ? 'COOLING' : 'FINISHED';
     return true;
@@ -1826,7 +1858,12 @@ export class RoastEngine {
       elapsedSec: round1(this.elapsedSec),
       bt: this.lastBt !== null ? round1(this.lastBt) : null,
       et: this.lastEt !== null ? round1(this.lastEt) : null,
-      ror: this.lastRor !== null ? round1(this.lastRor) : null,
+      ror:
+        this.state === 'COOLING' || this.state === 'FINISHED'
+          ? null
+          : this.lastRor !== null
+            ? round1(this.lastRor)
+            : null,
       lastTimestampMs: this.lastTimestampMs,
       events: this.events.map((e) => ({ ...e })),
       notes: this.notes.map((n) => ({ ...n })),
@@ -1997,7 +2034,7 @@ export class RoastEngine {
     }
 
     const summary: RoastSummary = {
-      version: 'v0.5.1',
+      version: 'v0.5.2',
       exportedAtIso: new Date(this.lastTimestampMs ?? Date.now()).toISOString(),
       targetDtrPct: this.options.targetDtrPct,
       rorWindowSec: this.options.rorWindowSec,

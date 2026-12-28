@@ -39,6 +39,8 @@ Chart.register(
 export type SourceMode = 'LIVE' | 'MOCK';
 export type ThemeMode = 'dark' | 'light';
 
+const ET_DATASET_LABEL = 'ET (°C)';
+
 export interface LoggerViewHandlers {
   onToggleSource: () => void;
   onSelectMockSpeed: (speed: MockSpeed) => void;
@@ -450,7 +452,7 @@ export function createLoggerView(
   const modPillBtns = new Map<ModulatorChannel, HTMLButtonElement>();
   const modPopover = document.createElement('div');
   modPopover.className =
-    'theme-panel absolute bottom-2 right-2 z-20 hidden max-w-[calc(100%-1rem)] flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/60 p-2 shadow-lg';
+    'theme-panel absolute top-1.5 right-1.5 z-20 hidden max-w-[calc(100%-0.75rem)] flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/60 p-2 shadow-lg';
 
   const modPopoverTitle = document.createElement('span');
   modPopoverTitle.className =
@@ -1046,7 +1048,11 @@ export function createLoggerView(
               size: 11,
             },
             filter: (item, data) => {
-              if (item.datasetIndex === 2 && !enableEt) {
+              const ds =
+                item.datasetIndex !== undefined
+                  ? data.datasets[item.datasetIndex]
+                  : undefined;
+              if (ds?.label === ET_DATASET_LABEL && !enableEt) {
                 return false;
               }
               if ((item.datasetIndex === 4 || item.datasetIndex === 5) && !activeRef) {
@@ -1057,7 +1063,6 @@ export function createLoggerView(
                 item.datasetIndex >= 6 &&
                 item.datasetIndex <= 8
               ) {
-                const ds = data.datasets[item.datasetIndex];
                 return Array.isArray(ds?.data) && ds.data.length > 0;
               }
               return true;
@@ -1148,7 +1153,7 @@ export function createLoggerView(
         yMod: {
           type: 'linear',
           display: false,
-          min: 0,
+          min: -20,
           max: 400,
         },
       },
@@ -1230,10 +1235,22 @@ export function createLoggerView(
     applyChartTheme(theme);
   }
 
+  function getEtDatasetIndex(): number {
+    return chart.data.datasets.findIndex((d) => d.label === ET_DATASET_LABEL);
+  }
+
   function setEnableEt(enabled: boolean): void {
     enableEt = enabled;
     etCard.classList.toggle('hidden', !enabled);
-    chart.data.datasets[2].hidden = !enabled;
+    etCard.classList.toggle('flex', enabled);
+    const etIdx = getEtDatasetIndex();
+    if (etIdx !== -1) {
+      chart.data.datasets[etIdx].hidden = !enabled;
+      chart.setDatasetVisibility(etIdx, enabled);
+      if (!enabled) {
+        chart.data.datasets[etIdx].data = [];
+      }
+    }
     chart.update('none');
   }
 
@@ -1660,6 +1677,7 @@ export function createLoggerView(
 
     // Update Chart.js datasets efficiently (no animation)
     // Null gaps are injected strictly at the Chart.js layer so stored RoastPoint records stay clean.
+    const dropEv = snapshot.events.find((e) => e.type === 'DROP');
     const btData: Array<{ x: number; y: number | null }> = [];
     const rorData: Array<{ x: number; y: number | null }> = [];
     const etData: Array<{ x: number; y: number | null }> = [];
@@ -1667,12 +1685,15 @@ export function createLoggerView(
 
     let prevPt: (typeof snapshot.points)[number] | null = null;
     for (const pt of snapshot.points) {
+      const withinRorRange = !dropEv || pt.timeSec <= dropEv.timeSec;
       const isGap =
         Boolean(pt.gapBefore) || (prevPt !== null && pt.timeSec - prevPt.timeSec > 3.5);
       if (isGap && prevPt !== null) {
         const gapX = (prevPt.timeSec + 0.05) / 60;
         btData.push({ x: gapX, y: null });
-        rorData.push({ x: gapX, y: null });
+        if (withinRorRange) {
+          rorData.push({ x: gapX, y: null });
+        }
         if (enableEt) {
           etData.push({ x: gapX, y: null });
         }
@@ -1680,7 +1701,7 @@ export function createLoggerView(
       const min = pt.timeSec / 60;
       btData.push({ x: min, y: pt.bt });
       if (pt.bt > maxTemp) maxTemp = pt.bt;
-      if (pt.ror !== null && pt.ror >= 0) {
+      if (withinRorRange && pt.ror !== null && pt.ror >= 0) {
         rorData.push({ x: min, y: pt.ror });
       }
       if (enableEt && pt.et !== null) {
@@ -1754,7 +1775,6 @@ export function createLoggerView(
     chart.data.datasets[2].data = etData;
     chart.data.datasets[3].data = projData;
 
-    const dropEv = snapshot.events.find((e) => e.type === 'DROP');
     const modEndTimeSec = dropEv ? dropEv.timeSec : snapshot.elapsedSec;
     const modSource = dropEv
       ? snapshot.modulators.filter((m) => m.timeSec <= dropEv.timeSec)
