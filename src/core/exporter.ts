@@ -58,6 +58,9 @@ interface ExportPalette {
   badgeMockBg: string;
   badgeMockBorder: string;
   badgeMockText: string;
+  badgeImportBg: string;
+  badgeImportBorder: string;
+  badgeImportText: string;
   footerAccent: string;
 }
 
@@ -85,6 +88,9 @@ function getExportPalette(theme: PngReportTheme): ExportPalette {
       badgeMockBg: 'rgba(120, 53, 15, 0.75)',
       badgeMockBorder: '#F59E0B',
       badgeMockText: '#FCD34D',
+      badgeImportBg: 'rgba(49, 46, 129, 0.75)',
+      badgeImportBorder: '#818CF8',
+      badgeImportText: '#C7D2FE',
       footerAccent: '#38BDF8',
     };
   }
@@ -111,6 +117,9 @@ function getExportPalette(theme: PngReportTheme): ExportPalette {
     badgeMockBg: '#FEF3C7',
     badgeMockBorder: '#D97706',
     badgeMockText: '#92400E',
+    badgeImportBg: '#E0E7FF',
+    badgeImportBorder: '#4F46E5',
+    badgeImportText: '#3730A3',
     footerAccent: '#0284C7',
   };
 }
@@ -216,19 +225,36 @@ export function renderBatchChartPngBase64(
   outCtx.fillText(codeText, 40, 38);
   const codeWidth = outCtx.measureText(codeText).width;
 
-  const isLive = batch.sourceMode === 'LIVE';
   const badgeX = 40 + codeWidth + 14;
   const badgeText = batch.sourceMode;
   outCtx.font = '700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   const badgeW = outCtx.measureText(badgeText).width + 18;
-  outCtx.fillStyle = isLive ? palette.badgeLiveBg : palette.badgeMockBg;
-  outCtx.strokeStyle = isLive ? palette.badgeLiveBorder : palette.badgeMockBorder;
+  const badgeBg =
+    batch.sourceMode === 'LIVE'
+      ? palette.badgeLiveBg
+      : batch.sourceMode === 'IMPORT'
+        ? palette.badgeImportBg
+        : palette.badgeMockBg;
+  const badgeBorder =
+    batch.sourceMode === 'LIVE'
+      ? palette.badgeLiveBorder
+      : batch.sourceMode === 'IMPORT'
+        ? palette.badgeImportBorder
+        : palette.badgeMockBorder;
+  const badgeTextColor =
+    batch.sourceMode === 'LIVE'
+      ? palette.badgeLiveText
+      : batch.sourceMode === 'IMPORT'
+        ? palette.badgeImportText
+        : palette.badgeMockText;
+  outCtx.fillStyle = badgeBg;
+  outCtx.strokeStyle = badgeBorder;
   outCtx.lineWidth = 1.5;
   outCtx.beginPath();
   outCtx.roundRect(badgeX, 20, badgeW, 24, 5);
   outCtx.fill();
   outCtx.stroke();
-  outCtx.fillStyle = isLive ? palette.badgeLiveText : palette.badgeMockText;
+  outCtx.fillStyle = badgeTextColor;
   outCtx.textBaseline = 'middle';
   outCtx.fillText(badgeText, badgeX + 9, 32.5);
   outCtx.textBaseline = 'alphabetic';

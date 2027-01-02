@@ -3,6 +3,10 @@ import { getPlatform } from './platform/index.ts';
 import type { ExportFileStatus, SerialDeviceInfo } from './platform/types.ts';
 import { AudioAlertManager } from './core/audioAlert.ts';
 import {
+  MAX_ALOG_FILE_BYTES,
+  importAlogText,
+} from './core/alogImporter.ts';
+import {
   createDefaultBatchMetadata,
   generateNextBatchCode,
 } from './core/batchMath.ts';
@@ -988,6 +992,49 @@ const historyView = createHistoryView(historyContainer, {
       } catch (err) {
         const info = getErrorInfo(err);
         historyView.showMessage(`Restore gagal: ${info.message}`, 'error');
+      }
+    })();
+  },
+  onImportAlogFile(file: File) {
+    void (async () => {
+      try {
+        if (!file.name.toLowerCase().endsWith('.alog')) {
+          historyView.showMessage(
+            'Format tidak didukung. Pilih file profil berekstensi .alog.',
+            'error',
+          );
+          return;
+        }
+        // Check size BEFORE reading full file contents into memory.
+        if (file.size > MAX_ALOG_FILE_BYTES) {
+          historyView.showMessage(
+            'Ukuran file .alog melebihi batas maksimum 5.0 MB.',
+            'error',
+          );
+          return;
+        }
+        const rawText = await file.text();
+        const { batch, warnings } = importAlogText(rawText, {
+          filename: file.name,
+        });
+        await saveBatch(batch);
+        await refreshHistoryView();
+        notifyMemoryFallbackIfNeeded();
+        const label = batch.meta.beanName.trim() || batch.meta.batchCode;
+        const warnSuffix =
+          warnings.length > 0 ? ` (${warnings.length} catatan: ${warnings[0]})` : '';
+        historyView.showMessage(
+          `Berhasil mengimpor "${label}"${warnSuffix}`,
+          'info',
+        );
+        diagView.appendSystemLog(
+          `Import .alog sukses: ${batch.meta.batchCode} (${batch.points.length} titik, ${warnings.length} warning).`,
+          'SYS',
+        );
+      } catch (err) {
+        const info = getErrorInfo(err);
+        historyView.showMessage(`Import .alog gagal: ${info.message}`, 'error');
+        diagView.appendSystemLog(`ERROR import .alog: ${info.message}`, 'ERR');
       }
     })();
   },

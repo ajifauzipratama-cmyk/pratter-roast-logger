@@ -51,13 +51,15 @@ export interface BatchMetadata {
   cuppingNotes: string;
 }
 
+export type BatchSourceMode = 'LIVE' | 'MOCK' | 'IMPORT';
+
 export interface BatchRecord {
   id: string;
   schemaVersion: 1;
   appVersion: string;
   createdAtIso: string;
   updatedAtIso: string;
-  sourceMode: 'LIVE' | 'MOCK';
+  sourceMode: BatchSourceMode;
   meta: BatchMetadata;
   summary: RoastSummary;
   points: RoastPoint[];
@@ -72,7 +74,7 @@ export interface BatchListItem {
   id: string;
   createdAtIso: string;
   updatedAtIso: string;
-  sourceMode: 'LIVE' | 'MOCK';
+  sourceMode: BatchSourceMode;
   meta: BatchMetadata;
   summary: RoastSummary;
   referenceBatchId?: string;

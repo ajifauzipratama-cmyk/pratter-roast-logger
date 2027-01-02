@@ -367,7 +367,12 @@ export function parseBackupJson(rawText: string): ParsedBackupResult {
           : 'v0.4.x',
       createdAtIso,
       updatedAtIso,
-      sourceMode: rec.sourceMode === 'MOCK' ? 'MOCK' : 'LIVE',
+      sourceMode:
+        rec.sourceMode === 'MOCK'
+          ? 'MOCK'
+          : rec.sourceMode === 'IMPORT'
+            ? 'IMPORT'
+            : 'LIVE',
       meta: {
         batchCode:
           typeof rawMeta.batchCode === 'string' && rawMeta.batchCode.trim()

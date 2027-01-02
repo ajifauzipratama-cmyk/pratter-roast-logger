@@ -283,6 +283,139 @@ function round1(val: number): number {
   return Math.round(val * 10) / 10;
 }
 
+/**
+ * Pure smoothed RoR calculation (delta window + clamp [-40, 45] + 5-sample SMA).
+ * Reused by both live RoastEngine and clean-room profile importers so RoR formulas live in one place.
+ */
+export function computeSmoothedRorSample(
+  points: readonly RoastPoint[],
+  rawRorHistory: Array<{ timeSec: number; value: number }>,
+  timeSec: number,
+  bt: number,
+  windowSec: 30 | 60,
+  minSampleTime = 0,
+): number | null {
+  const segElapsed = timeSec - minSampleTime;
+  const targetPastTime = timeSec - windowSec;
+  let refPoint: RoastPoint | null = null;
+
+  if (points.length > 0 && segElapsed >= 10) {
+    if (segElapsed >= windowSec) {
+      let bestDiff = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < points.length; i += 1) {
+        const p = points[i];
+        if (p.timeSec < minSampleTime) {
+          continue;
+        }
+        const diff = Math.abs(p.timeSec - targetPastTime);
+        if (diff <= bestDiff) {
+          bestDiff = diff;
+          refPoint = p;
+        }
+      }
+    } else {
+      for (let i = 0; i < points.length; i += 1) {
+        const p = points[i];
+        if (p.timeSec >= minSampleTime) {
+          if (timeSec - p.timeSec >= 10) {
+            refPoint = p;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  if (!refPoint) {
+    return null;
+  }
+
+  const dt = timeSec - refPoint.timeSec;
+  if (!Number.isFinite(dt) || dt < 5) {
+    return null;
+  }
+
+  const rawRor = ((bt - refPoint.bt) / dt) * 60;
+  const clampedRor = clamp(rawRor, -40, 45);
+  rawRorHistory.push({ timeSec, value: clampedRor });
+
+  const slice = rawRorHistory.slice(-ROR_MA_SAMPLES);
+  let sum = 0;
+  for (let i = 0; i < slice.length; i += 1) {
+    sum += slice[i].value;
+  }
+  return sum / slice.length;
+}
+
+/**
+ * Pure phase duration & percentage calculation from roast events.
+ */
+export function computePhaseMetrics(
+  events: readonly RoastEvent[],
+  fallbackElapsedSec: number,
+  isIdle = false,
+): PhaseMetrics {
+  const drop = events.find((e) => e.type === 'DROP');
+  const totalSec = drop ? drop.timeSec : fallbackElapsedSec;
+  const de = events.find((e) => e.type === 'DRY_END');
+  const fc = events.find((e) => e.type === 'FC_START');
+
+  if (totalSec <= 0 || isIdle) {
+    return {
+      drySec: null,
+      midSec: null,
+      devSec: null,
+      dryPct: null,
+      midPct: null,
+      devPct: null,
+    };
+  }
+
+  const drySec = de ? de.timeSec : totalSec;
+  const midSec = de
+    ? fc
+      ? Math.max(0, fc.timeSec - de.timeSec)
+      : Math.max(0, totalSec - de.timeSec)
+    : null;
+  const devSec = fc ? Math.max(0, totalSec - fc.timeSec) : null;
+
+  return {
+    drySec: round1(drySec),
+    midSec: midSec !== null ? round1(midSec) : null,
+    devSec: devSec !== null ? round1(devSec) : null,
+    dryPct: round1((drySec / totalSec) * 100),
+    midPct: midSec !== null ? round1((midSec / totalSec) * 100) : null,
+    devPct: devSec !== null ? round1((devSec / totalSec) * 100) : null,
+  };
+}
+
+/**
+ * Pure 15-second bucket-threshold downsampling (works reliably for 1 Hz, 3 s, or jittered sampling).
+ * Always keeps the final point if it was not already captured by a bucket boundary.
+ */
+export function downsamplePoints15s(
+  points: readonly RoastPoint[],
+): RoastPoint[] {
+  const samples15s: RoastPoint[] = [];
+  let nextBucket = 0;
+  for (const pt of points) {
+    if (pt.timeSec >= nextBucket) {
+      samples15s.push({ ...pt });
+      while (nextBucket <= pt.timeSec) {
+        nextBucket += 15;
+      }
+    }
+  }
+  if (points.length > 0) {
+    const last = points[points.length - 1];
+    const prev = samples15s[samples15s.length - 1];
+    if (!prev || prev.timeSec !== last.timeSec) {
+      samples15s.push({ ...last });
+    }
+  }
+  return samples15s;
+}
+
 export class RoastEngine {
   private options: RoastEngineOptions;
 
@@ -1015,58 +1148,14 @@ export class RoastEngine {
   }
 
   private computeSmoothedRor(timeSec: number, bt: number): number | null {
-    const windowSec = this.options.rorWindowSec;
-    const minSampleTime = this.postGapStartTimeSec ?? 0;
-    const segElapsed = timeSec - minSampleTime;
-    const targetPastTime = timeSec - windowSec;
-    let refPoint: RoastPoint | null = null;
-
-    if (this.points.length > 0 && segElapsed >= 10) {
-      if (segElapsed >= windowSec) {
-        let bestDiff = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < this.points.length; i += 1) {
-          const p = this.points[i];
-          if (p.timeSec < minSampleTime) {
-            continue;
-          }
-          const diff = Math.abs(p.timeSec - targetPastTime);
-          if (diff <= bestDiff) {
-            bestDiff = diff;
-            refPoint = p;
-          }
-        }
-      } else {
-        for (let i = 0; i < this.points.length; i += 1) {
-          const p = this.points[i];
-          if (p.timeSec >= minSampleTime) {
-            if (timeSec - p.timeSec >= 10) {
-              refPoint = p;
-            }
-            break;
-          }
-        }
-      }
-    }
-
-    if (!refPoint) {
-      return null;
-    }
-
-    const dt = timeSec - refPoint.timeSec;
-    if (dt < 5) {
-      return null;
-    }
-
-    const rawRor = ((bt - refPoint.bt) / dt) * 60;
-    const clampedRor = clamp(rawRor, -40, 45);
-    this.rawRorHistory.push({ timeSec, value: clampedRor });
-
-    const slice = this.rawRorHistory.slice(-ROR_MA_SAMPLES);
-    let sum = 0;
-    for (let i = 0; i < slice.length; i += 1) {
-      sum += slice[i].value;
-    }
-    return sum / slice.length;
+    return computeSmoothedRorSample(
+      this.points,
+      this.rawRorHistory,
+      timeSec,
+      bt,
+      this.options.rorWindowSec,
+      this.postGapStartTimeSec ?? 0,
+    );
   }
 
   private updateAutoTp(timeSec: number, bt: number, et: number | null): void {
@@ -1493,38 +1582,11 @@ export class RoastEngine {
   }
 
   private computePhases(): PhaseMetrics {
-    const drop = this.getEvent('DROP');
-    const totalSec = drop ? drop.timeSec : this.elapsedSec;
-    const de = this.getEvent('DRY_END');
-    const fc = this.getEvent('FC_START');
-
-    if (totalSec <= 0 || this.state === 'IDLE') {
-      return {
-        drySec: null,
-        midSec: null,
-        devSec: null,
-        dryPct: null,
-        midPct: null,
-        devPct: null,
-      };
-    }
-
-    const drySec = de ? de.timeSec : totalSec;
-    const midSec = de
-      ? fc
-        ? Math.max(0, fc.timeSec - de.timeSec)
-        : Math.max(0, totalSec - de.timeSec)
-      : null;
-    const devSec = fc ? Math.max(0, totalSec - fc.timeSec) : null;
-
-    return {
-      drySec: round1(drySec),
-      midSec: midSec !== null ? round1(midSec) : null,
-      devSec: devSec !== null ? round1(devSec) : null,
-      dryPct: round1((drySec / totalSec) * 100),
-      midPct: midSec !== null ? round1((midSec / totalSec) * 100) : null,
-      devPct: devSec !== null ? round1((devSec / totalSec) * 100) : null,
-    };
+    return computePhaseMetrics(
+      this.events,
+      this.elapsedSec,
+      this.state === 'IDLE',
+    );
   }
 
   private computeDePrediction(): {
@@ -2016,22 +2078,7 @@ export class RoastEngine {
   getRoastSummary(): RoastSummary {
     const drop = this.getEvent('DROP');
     const durationSec = round1(drop ? drop.timeSec : this.elapsedSec);
-
-    const samples15s: RoastPoint[] = [];
-    let nextBucket = 0;
-    for (const pt of this.points) {
-      if (pt.timeSec >= nextBucket) {
-        samples15s.push({ ...pt });
-        nextBucket += 15;
-      }
-    }
-    if (this.points.length > 0) {
-      const last = this.points[this.points.length - 1];
-      const prev = samples15s[samples15s.length - 1];
-      if (!prev || prev.timeSec !== last.timeSec) {
-        samples15s.push({ ...last });
-      }
-    }
+    const samples15s = downsamplePoints15s(this.points);
 
     const summary: RoastSummary = {
       version: 'v0.6.0',

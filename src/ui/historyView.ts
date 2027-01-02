@@ -8,6 +8,7 @@ export interface HistoryViewHandlers {
   onClearReference: () => void;
   onBackupAllJson: () => void;
   onRestoreBackupFile: (file: File) => void;
+  onImportAlogFile: (file: File) => void;
   onCompareBatches: (ids: string[]) => void;
 }
 
@@ -116,12 +117,36 @@ export function createHistoryView(
     restoreFileInput.click();
   });
 
+  // Omit strict MIME accept so Android WebView file pickers keep `.alog` files selectable.
+  const alogFileInput = document.createElement('input');
+  alogFileInput.type = 'file';
+  alogFileInput.className = 'hidden';
+  alogFileInput.addEventListener('change', () => {
+    const file = alogFileInput.files?.[0];
+    alogFileInput.value = '';
+    if (file) {
+      handlers.onImportAlogFile(file);
+    }
+  });
+
+  const importAlogBtn = document.createElement('button');
+  importAlogBtn.type = 'button';
+  importAlogBtn.title = 'Format profil .alog';
+  importAlogBtn.className =
+    'cursor-pointer rounded-md border border-indigo-400/60 bg-indigo-500/15 px-3 py-1.5 text-xs font-bold text-indigo-300 transition hover:bg-indigo-500/25';
+  importAlogBtn.textContent = 'Import .alog';
+  importAlogBtn.addEventListener('click', () => {
+    alogFileInput.click();
+  });
+
   rightHead.append(
     searchInput,
     compareToggleBtn,
     backupBtn,
     restoreBtn,
+    importAlogBtn,
     restoreFileInput,
+    alogFileInput,
   );
   header.append(leftHead, rightHead);
 
@@ -319,7 +344,9 @@ export function createHistoryView(
       modePill.className =
         item.sourceMode === 'LIVE'
           ? 'font-mono-tech rounded border border-emerald-500/40 bg-emerald-950/60 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300'
-          : 'font-mono-tech rounded border border-amber-500/40 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-300';
+          : item.sourceMode === 'IMPORT'
+            ? 'font-mono-tech rounded border border-indigo-400/50 bg-indigo-950/60 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300'
+            : 'font-mono-tech rounded border border-amber-500/40 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-300';
       modePill.textContent = item.sourceMode;
       codeWrap.append(code, modePill);
 

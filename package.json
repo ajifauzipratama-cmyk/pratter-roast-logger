@@ -12,7 +12,8 @@
     "build:desktop": "tauri build",
     "test:modbus": "node scripts/verify-modbus.mjs",
     "test:roast": "node scripts/verify-roast-engine.mjs",
-    "test:export": "node scripts/verify-exporter.mjs"
+    "test:export": "node scripts/verify-exporter.mjs",
+    "test:alog": "node scripts/verify-alog.mjs"
   },
   "dependencies": {
     "@capacitor-community/keep-awake": "^8.0.1",
